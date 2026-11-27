@@ -553,7 +553,12 @@ async function run({ github, context, core, start, now = Date.now() }) {
         // releasing: new progress, a pin or a linked PR may have arrived since the
         // run's snapshots were taken.
         const released = await unassign(issue.number, assignee.login, undefined,
-          async latest => await stillIdle(latest) && !hasLinkedPR(await openPRs(true)));
+          async latest => {
+            if (!await stillIdle(latest) || hasLinkedPR(await openPRs(true))) return false;
+            // Pagination may take long enough for the assignee to post or for a
+            // maintainer to pin the issue. Check again before removing anyone.
+            return stillIdle(await getIssue(issue.number));
+          });
         if (!released) continue;
         await say(issue.number, `expired-${assignee.login}-${activity}`, `@${assignee.login}, this assignment was released after ${config.inactivityExpiryDays} days of inactivity. If the issue is still open and unassigned, ask a maintainer to assign you again if you want to continue.`);
       }

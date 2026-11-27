@@ -610,6 +610,33 @@ test('the final expiry read honors a new pin; explicit release still works', asy
   assert.equal(f.state.issues.get(1).assignees.length, 0);
 });
 
+test('final PR listing protects a linked draft and concurrent assignment activity', async () => {
+  for (const change of ['draft', 'pin', 'progress']) {
+    const f = assignmentFixture();
+    await runAt(f, ms(8)); // Send the reminder; expiry is due on day 15.
+    const list = f.github.rest.pulls.list;
+    let listings = 0;
+    f.github.rest.pulls.list = async args => {
+      // The scheduled run reads its initial snapshot, refreshes before expiry,
+      // and lists once more for this assignment immediately before release.
+      if (++listings === 3) {
+        if (change === 'draft') f.state.prs.set(10, pr(10, { draft: true, created_at: date(15) }));
+        if (change === 'pin') f.state.issues.get(1).labels.push(label(config.pinnedLabel));
+        if (change === 'progress') f.state.comments.get(1).push({ id: 102, user: user('alice'), created_at: date(15), body: 'Progress update' });
+      }
+      return list(args);
+    };
+    await runAt(f, ms(15));
+    assert.ok(listings >= 3, change);
+    assert.deepEqual(f.state.issues.get(1).assignees, [user('alice')], change);
+    if (change === 'draft') {
+      await f.execute('pull_request_target', { action: 'opened', pull_request: f.state.prs.get(10) });
+      assert.equal(f.state.prs.get(10).state, 'open');
+      assert.equal(f.state.checkWrites.at(-1)?.conclusion, 'success');
+    }
+  }
+});
+
 test('a scheduled run retries cleanup after closing succeeded but release failed', async () => {
   const f = fixture({ issues: [issue(1, { labels: [label(config.needsTriageLabel), label(config.assignedLabel)], assignees: [user('alice')] })], prs: [pr()] });
   const remove = f.github.rest.issues.removeAssignees;
