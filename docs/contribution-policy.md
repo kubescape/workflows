@@ -10,21 +10,26 @@ apply after activation, including to draft PRs.
 1. New issues receive `status: needs-triage`, except issues opened by a maintainer
    with write, maintain or admin permission. For other issues, a maintainer
    removes the label when it is ready for work.
-2. Read the issue and its prerequisites, then ask a maintainer to assign you.
-   **Self-assignment is not allowed**, including `/assign-me` and a maintainer
-   assigning themselves. Wait for another maintainer to assign you before
-   starting. Creating an issue does not grant assignment rights; a maintainer
-   may assign its author after triage. `/unassign-me` remains available to release
-   your own assignment.
+2. Read the issue and its prerequisites. Once `status: needs-triage` has been
+   removed, anyone can assign themselves with `/assign-me` or assign another
+   contributor with `/assign @user`. While the label is present, only a
+   maintainer or triager (triage, write, maintain or admin role) can assign. When
+   they do, the label is removed automatically after the assignment is confirmed,
+   and the same applies to their own `/assign-me` (proposed; awaiting maintainer
+   confirmation). `/unassign-me` releases your own assignment.
 3. A contributor can hold at most **three open issue assignments per repository**, including
    manually assigned issues. There is no open-PR limit. At most two of those
    assignments can carry any one of `good first issue` or `good second issue`.
-4. Maintainers with write, maintain or admin permission can use `/assign @user`
-   and `/unassign @user`. Assignment requires completed triage and available
-   capacity. Issues already assigned to someone else require coordination.
+4. Maintainers with write, maintain or admin permission can use `/unassign @user`.
+   Every assignment requires an open issue, available capacity and no other
+   assignee; issues already assigned to someone else require coordination. The bot
+   confirms the assignment on the issue itself: when GitHub does not assign the user
+   (for example an unknown or ineligible username) it says so, adds no
+   label and changes nothing.
 5. The issue-assigned event also checks assignments made through GitHub's UI or
-   API. Self-assignment is reversed with an explanation. A queued event does not
-   undo a later valid assignment by another maintainer. GitHub administrators
+   API against the same rules; an assignment that breaks them is reversed with an
+   explanation. A queued event does not undo a later valid assignment by another
+   maintainer. GitHub administrators
    retain control of repository settings; this workflow enforces the process
    while enabled, rather than removing their platform permissions.
 
@@ -100,6 +105,8 @@ issue from another contributor.
 **Automatic recovery after an inactivity closure.** When the bot closes a PR for
 inactivity it releases the author's assignment and writes a hidden record on the PR
 (the author, the fixing issues assigned at that moment, and the exact closure time).
+Every inactivity closure, including a second or third one after recoveries, gets its
+own explanation; reruns of the same closure never repeat it.
 If the **author** reopens that PR, the assignment is restored automatically, the
 `📍 Assigned` label is added back, and a new response window starts (any earlier
 reminder is ignored). This happens only when all of these hold, checked on the live
