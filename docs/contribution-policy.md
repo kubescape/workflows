@@ -11,12 +11,16 @@ apply after activation, including to draft PRs.
    with write, maintain or admin permission. For other issues, a maintainer
    removes the label when it is ready for work.
 2. Read the issue and its prerequisites. Once `status: needs-triage` has been
-   removed, anyone can assign themselves with `/assign-me` or assign another
-   contributor with `/assign @user`. While the label is present, only a
-   maintainer or triager (triage, write, maintain or admin role) can assign. When
-   they do, the label is removed automatically after the assignment is confirmed,
-   and the same applies to their own `/assign-me` (proposed; awaiting maintainer
-   confirmation). `/unassign-me` releases your own assignment.
+   removed, `/assign-me` and `/assign @user` are available to anyone, and while the
+   label is present only a maintainer or triager (triage, write, maintain or admin
+   role) can assign. Assigning removes the label after the assignment is confirmed.
+   `/unassign-me` releases your own assignment.
+
+   **Proposed, not yet approved:** allowing `/assign-me` after triage and letting
+   triagers use `/assign @user` before triage. The approved guide in
+   `kubescape/project-governance#41` still says self-assignment, including
+   `/assign-me`, is not allowed. Until a maintainer approves the change, treat that
+   guide as the current policy.
 3. A contributor can hold at most **three open issue assignments per repository**, including
    manually assigned issues. There is no open-PR limit. At most two of those
    assignments can carry any one of `good first issue` or `good second issue`.

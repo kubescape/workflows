@@ -2180,6 +2180,10 @@ test('every inactivity closure of a recovered PR gets its own explanation, once,
   assert.equal(closures().length, 3);
   assert.equal(records().length, 3);
   assert.equal(new Set(closures().map(c => c.body.split('\n')[0])).size, 3, 'distinct markers');
+  // The explanation marker is the record marker minus "stale-": closure-<request id>-<window start>.
+  const marker = c => c.body.split('\n')[0].match(/kubescape-policy:([\w-]+) -->/)[1];
+  assert.deepEqual(closures().map(marker), records().map(marker).map(key => key.replace('stale-', '')));
+  for (const key of closures().map(marker)) assert.match(key, /^closure-\d+-\d+$/);
   await reopen(f, ms(reopened));
   assert.deepEqual(assigneeNames(f), ['alice'], 'recovery after the third closure');
 });
