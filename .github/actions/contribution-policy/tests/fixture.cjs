@@ -51,7 +51,8 @@ function fixture({ issues = [issue(1, { assignees: [user('alice')] })], prs = []
       update: endpoint(a => { const c = state.checks.get(a.check_run_id); Object.assign(c, a); state.checkWrites.push(structuredClone(c)); return c; }),
     },
     repos: {
-      getCollaboratorPermissionLevel: endpoint(a => ({ permission: state.permissions.get(a.username) ?? 'read' })),
+      // Like GitHub, `permission` is the legacy field (triage reads as read, maintain as write); `role_name` is exact.
+      getCollaboratorPermissionLevel: endpoint(a => { const role = state.permissions.get(a.username) ?? 'read'; return { permission: { maintain: 'write', triage: 'read' }[role] ?? role, role_name: role }; }),
 
     },
   };

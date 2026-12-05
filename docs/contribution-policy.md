@@ -10,21 +10,30 @@ apply after activation, including to draft PRs.
 1. New issues receive `status: needs-triage`, except issues opened by a maintainer
    with write, maintain or admin permission. For other issues, a maintainer
    removes the label when it is ready for work.
-2. Read the issue and its prerequisites, then ask a maintainer to assign you.
-   **Self-assignment is not allowed**, including `/assign-me` and a maintainer
-   assigning themselves. Wait for another maintainer to assign you before
-   starting. Creating an issue does not grant assignment rights; a maintainer
-   may assign its author after triage. `/unassign-me` remains available to release
-   your own assignment.
+2. Read the issue and its prerequisites. Once `status: needs-triage` has been
+   removed, `/assign-me` and `/assign @user` are available to anyone, and while the
+   label is present only a maintainer or triager (triage, write, maintain or admin
+   role) can assign. Assigning removes the label after the assignment is confirmed.
+   `/unassign-me` releases your own assignment.
+
+   **Proposed, not yet approved:** allowing `/assign-me` after triage and letting
+   triagers use `/assign @user` before triage. The approved guide in
+   `kubescape/project-governance#41` still says self-assignment, including
+   `/assign-me`, is not allowed. Until a maintainer approves the change, treat that
+   guide as the current policy.
 3. A contributor can hold at most **three open issue assignments per repository**, including
    manually assigned issues. There is no open-PR limit. At most two of those
    assignments can carry any one of `good first issue` or `good second issue`.
-4. Maintainers with write, maintain or admin permission can use `/assign @user`
-   and `/unassign @user`. Assignment requires completed triage and available
-   capacity. Issues already assigned to someone else require coordination.
+4. Maintainers with write, maintain or admin permission can use `/unassign @user`.
+   Every assignment requires an open issue, available capacity and no other
+   assignee; issues already assigned to someone else require coordination. The bot
+   confirms the assignment on the issue itself: when GitHub does not assign the user
+   (for example an unknown or ineligible username) it says so, adds no
+   label and changes nothing.
 5. The issue-assigned event also checks assignments made through GitHub's UI or
-   API. Self-assignment is reversed with an explanation. A queued event does not
-   undo a later valid assignment by another maintainer. GitHub administrators
+   API against the same rules; an assignment that breaks them is reversed with an
+   explanation. A queued event does not undo a later valid assignment by another
+   maintainer. GitHub administrators
    retain control of repository settings; this workflow enforces the process
    while enabled, rather than removing their platform permissions.
 
@@ -100,6 +109,8 @@ issue from another contributor.
 **Automatic recovery after an inactivity closure.** When the bot closes a PR for
 inactivity it releases the author's assignment and writes a hidden record on the PR
 (the author, the fixing issues assigned at that moment, and the exact closure time).
+Every inactivity closure, including a second or third one after recoveries, gets its
+own explanation; reruns of the same closure never repeat it.
 If the **author** reopens that PR, the assignment is restored automatically, the
 `📍 Assigned` label is added back, and a new response window starts (any earlier
 reminder is ignored). This happens only when all of these hold, checked on the live
@@ -286,13 +297,40 @@ caller PRs. No network requests or real issue/PR mutations occur.
 | Invalid PR sharing a head with an exempt maintainer PR | Both open; no check | Both open; aggregate failure |
 
 Repeating the same event updates one check run rather than creating additional
-runs. The shared suite passes 153 tests; the rollout generator passes four tests.
+runs. The current shared suite passes 167 tests; the rollout generator passes four tests.
 The proof script asserts the results and is also run in policy CI against HEAD.
 
 This is offline behavior evidence, not a Kubevuln pilot. GitHub token permissions,
 fork behavior, event delivery and required-check rules must still be validated
 on Kubevuln after the proposal and workflow reviews. The same-head aggregate can
 block a valid sibling PR; maintainer acceptance of that tradeoff remains required.
+
+### Assignment changes in PR #113
+
+The assignment proof runs the same four commands and mocked API responses against
+the reviewed `main` revision and the PR implementation:
+
+```sh
+node scripts/contribution-policy-proof.cjs b61b604ed57fe18a30a67f02a92e5a40f68ef920 --assignments
+node scripts/contribution-policy-proof.cjs HEAD --assignments
+```
+
+| Scenario | Reviewed `main` | PR implementation |
+| --- | --- | --- |
+| Contributor uses `/assign-me` after triage | Self-assignment denied | Contributor assigned; Assigned label added |
+| Contributor uses `/assign-me` before triage | Self-assignment denied | Asked to wait for triage; no assignment |
+| Triager uses `/assign @bob` before triage | Maintainer permission required | Bob assigned; needs-triage removed |
+| Maintainer uses `/assign @ghost`; API drops the assignee | Reports assigned and adds Assigned despite no assignee | Reports GitHub did not assign ghost; no Assigned label |
+
+The assertions check assignees, labels and bot responses against the proposed
+behavior: `main` reports `assignment scenarios: 0/4 passed` (exit 1); the PR
+reports `assignment scenarios: 4/4 passed` (exit 0). The untriaged contributor is
+rejected in both revisions, but the explanation changes. The existing Node suite
+passes 167 tests on the PR. CI runs the assignment proof against HEAD.
+
+These are offline fixtures, not live GitHub assignments. Maintainer approval for
+self-assignment after triage and triager assignment is still required, as raised
+in [the PR review](https://github.com/kubescape/workflows/pull/113#pullrequestreview-6171877432).
 
 ### API usage during scheduled checks
 

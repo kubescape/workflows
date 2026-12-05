@@ -124,11 +124,11 @@ and does not change race detection or assertions inside tests.
 ## Contribution policy
 
 The shared action at `.github/actions/contribution-policy` applies the same
-maintainer-assigned contribution policy to Kubescape repositories. Each
+issue assignment and contribution policy to Kubescape repositories. Each
 repository uses a small caller workflow pinned to a full reviewed commit of this
 repository. The three-assignment limit is **per repository**, not organization-wide.
 
-The action rejects self-assignment, checks issue triage and PR ownership, and
+The action requires triage before assignment, checks PR ownership, and
 handles inactivity reminders and automatic closure. Repositories with issues
 disabled skip issue requirements but retain the stale requested-changes policy.
 Nothing executes contributor code with write permissions.
