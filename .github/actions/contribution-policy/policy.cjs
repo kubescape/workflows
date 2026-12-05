@@ -102,7 +102,10 @@ async function run({ github, context, core, start, now = Date.now() }) {
   }
   const maintainer = async login => (await permissionOf(login)).maintainer;
   // The legacy `permission` field reports the triage role as read, so the role name decides.
-  const triager = async login => (await permissionOf(login)).maintainer || (await permissionOf(login)).role === 'triage';
+  const triager = async login => {
+    const { maintainer, role } = await permissionOf(login);
+    return maintainer || role === 'triage';
+  };
   const botComment = (comment, marker) => comment.user.login === BOT && comment.user.type === 'Bot' && comment.body?.startsWith(marker);
   async function say(number, key, text) {
     const marker = `<!-- kubescape-policy:${key} -->`;
@@ -267,7 +270,8 @@ async function run({ github, context, core, start, now = Date.now() }) {
     if (!await canClose()) return;
     // Durable retry marker: token-authored closes do not start another run.
     await addLabel(pr.number, config.cleanupLabel);
-    // A stale closure is one cycle of a reopened PR: each gets its own explanation.
+    // stale-closure-<request id>-<window start> records recovery data; the matching
+    // closure-<request id>-<window start> marker deduplicates that cycle's explanation.
     await say(pr.number, recordKey ? recordKey.replace('stale-', '') : 'closure', `${reason}\n\nSee the [contribution guide](https://github.com/kubescape/project-governance/blob/main/CONTRIBUTING.md).`);
     // Computed in memory: nothing about the record is visible until the PR is closed.
     let record;

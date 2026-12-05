@@ -293,13 +293,40 @@ caller PRs. No network requests or real issue/PR mutations occur.
 | Invalid PR sharing a head with an exempt maintainer PR | Both open; no check | Both open; aggregate failure |
 
 Repeating the same event updates one check run rather than creating additional
-runs. The shared suite passes 153 tests; the rollout generator passes four tests.
+runs. The current shared suite passes 167 tests; the rollout generator passes four tests.
 The proof script asserts the results and is also run in policy CI against HEAD.
 
 This is offline behavior evidence, not a Kubevuln pilot. GitHub token permissions,
 fork behavior, event delivery and required-check rules must still be validated
 on Kubevuln after the proposal and workflow reviews. The same-head aggregate can
 block a valid sibling PR; maintainer acceptance of that tradeoff remains required.
+
+### Assignment changes in PR #113
+
+The assignment proof runs the same four commands and mocked API responses against
+the reviewed `main` revision and the PR implementation:
+
+```sh
+node scripts/contribution-policy-proof.cjs b61b604ed57fe18a30a67f02a92e5a40f68ef920 --assignments
+node scripts/contribution-policy-proof.cjs HEAD --assignments
+```
+
+| Scenario | Reviewed `main` | PR implementation |
+| --- | --- | --- |
+| Contributor uses `/assign-me` after triage | Self-assignment denied | Contributor assigned; Assigned label added |
+| Contributor uses `/assign-me` before triage | Self-assignment denied | Asked to wait for triage; no assignment |
+| Triager uses `/assign @bob` before triage | Maintainer permission required | Bob assigned; needs-triage removed |
+| Maintainer uses `/assign @ghost`; API drops the assignee | Reports assigned and adds Assigned despite no assignee | Reports GitHub did not assign ghost; no Assigned label |
+
+The assertions check assignees, labels and bot responses against the proposed
+behavior: `main` reports `assignment scenarios: 0/4 passed` (exit 1); the PR
+reports `assignment scenarios: 4/4 passed` (exit 0). The untriaged contributor is
+rejected in both revisions, but the explanation changes. The existing Node suite
+passes 167 tests on the PR. CI runs the assignment proof against HEAD.
+
+These are offline fixtures, not live GitHub assignments. Maintainer approval for
+self-assignment after triage and triager assignment is still required, as raised
+in [the PR review](https://github.com/kubescape/workflows/pull/113#pullrequestreview-6171877432).
 
 ### API usage during scheduled checks
 

@@ -33,3 +33,4 @@ jobs:
         run: |
           node scripts/contribution-policy-proof.cjs df625673d52f8eac4a4619069e83b8b19cd61c8b
           node scripts/contribution-policy-proof.cjs HEAD
+          node scripts/contribution-policy-proof.cjs HEAD --assignments
