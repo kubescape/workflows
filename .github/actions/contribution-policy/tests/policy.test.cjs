@@ -50,7 +50,7 @@ test('reminder bot activity cannot extend an assignment', () => {
 
 test('queued commands use current issue labels instead of the event snapshot', async () => {
   const f = fixture({ issues: [issue(1)] });
-  const comment = { id: 1, body: '/assign @alice', user: user('bob') };
+  const comment = { id: 1, body: '/assign @alice', user: user('maintainer') };
   f.state.comments.set(1, [comment]);
   f.state.issues.get(1).labels.push(label(config.needsTriageLabel));
   await f.execute('issue_comment', { issue: issue(1), comment });
@@ -69,12 +69,12 @@ test('command retries do not duplicate assignment or confirmation; fake bot mark
   assert.equal(g.state.issues.get(1).assignees[0].login, 'alice');
 });
 
-test('only maintainers can unassign other contributors', async () => {
-  const f = fixture({ issues: [issue(1, { assignees: [user('bob')] })] });
-  await f.command(1, '/unassign @bob');
-  assert.equal(f.state.issues.get(1).assignees.length, 1);
-  await f.command(1, '/unassign @bob', 'maintainer');
+test('only maintainers can use manual assignment commands', async () => {
+  const f = fixture({ issues: [issue(1)] });
+  await f.command(1, '/assign @bob');
   assert.equal(f.state.issues.get(1).assignees.length, 0);
+  await f.command(1, '/assign @bob', 'maintainer');
+  assert.equal(f.state.issues.get(1).assignees[0].login, 'bob');
 });
 
 test('new issues get needs-triage even when created without a template', async () => {
@@ -351,6 +351,15 @@ test('reopening an inactive PR starts a new warning window', async () => {
 });
 
 
+test('all self-assignment commands are rejected, including maintainer aliases', async () => {
+  for (const [login, command] of [['alice', '/assign-me'], ['maintainer', '/assign-me'], ['maintainer', '/assign @maintainer']]) {
+    const f = fixture({ issues: [issue(1)] });
+    await f.command(1, command, login);
+    assert.equal(f.state.issues.get(1).assignees.length, 0);
+    assert.match(f.state.comments.get(1).at(-1).body, /Self-assignment is not allowed/);
+  }
+});
+
 test('maintainer assignment cannot exceed three active assignments', async () => {
   const f = fixture({ issues: [issue(1), ...[2, 3, 4].map(n => issue(n, { assignees: [user('alice')] }))] });
   await f.command(1, '/assign @alice', 'maintainer');
@@ -472,9 +481,11 @@ test('assignment expires at 14 inactive days, not at 13 days', async () => {
   assert.equal(f.state.issues.get(1).assignees.length, 0);
 });
 
-test('issue author can self-assign once the issue is triaged', async () => {
+test('issue author cannot self-assign but can be assigned by a maintainer after triage', async () => {
   const f = fixture({ issues: [issue(1, { user: user('alice') })] });
   await f.command(1, '/assign-me');
+  assert.equal(f.state.issues.get(1).assignees.length, 0);
+  await f.command(1, '/assign @alice', 'maintainer');
   assert.deepEqual(f.state.issues.get(1).assignees, [user('alice')]);
 });
 
@@ -668,8 +679,7 @@ test('one failing PR does not prevent another check or assignment reminder', asy
 test('assignments processed before opened still require explicit triage', async () => {
   const f = fixture({ prs: [pr(10, { labels: [label(config.pinnedLabel)] })] });
   f.state.events.set(1, [{ id: 1, event: 'assigned', actor: user('maintainer'), assignee: user('alice'), created_at: date(11) }]);
-  f.state.events.get(1)[0].actor = user('bob');
-  await f.execute('issues', { action: 'assigned', issue: issue(1), assignee: user('alice'), sender: user('bob') });
+  await f.execute('issues', { action: 'assigned', issue: issue(1), assignee: user('alice'), sender: user('maintainer') });
   assert.equal(f.state.issues.get(1).assignees.length, 0);
   assert.ok(f.state.issues.get(1).labels.some(l => l.name === config.needsTriageLabel));
   assert.equal(f.state.checkWrites.at(-1).conclusion, 'failure');
@@ -1930,7 +1940,7 @@ test('recovery trusts a closing event only when its actor is a Bot account named
 });
 
 test('a refused self-assignment synchronizes the label exactly once, inside the error handling', async () => {
-  const f = fixture({ day: 1, issues: [issue(1, { assignees: [user('alice')], labels: [label(config.assignedLabel)] }), ...[2, 3, 4].map(n => issue(n, { assignees: [user('alice')] }))] });
+  const f = fixture({ day: 1, issues: [issue(1, { assignees: [user('alice')], labels: [label(config.assignedLabel)] })] });
   f.state.events.get(1).push({ id: 9, event: 'assigned', actor: user('alice'), assignee: user('alice'), created_at: date(1) });
   let readsAfterRelease = 0, released = false;
   const remove = f.github.rest.issues.removeAssignees, get = f.github.rest.issues.get;
@@ -1942,107 +1952,37 @@ test('a refused self-assignment synchronizes the label exactly once, inside the 
   assert.equal(readsAfterRelease, 2, 'one read by the single synchronization (label removal check included), none by a second one');
 });
 
-// -- Assignment permissions, verified assignment and repeated stale closures --------
+// -- Verified assignment and repeated stale closures ---------------------------------
 
-const untriaged = (n = 1, extra = {}) => issue(n, { labels: [label(config.needsTriageLabel)], ...extra });
 const hasNamed = (n, f, name) => hasLabelNamed(f.state.issues.get(n), name);
 const lastNote = (f, n = 1) => f.state.comments.get(n).filter(isBot).at(-1)?.body ?? '';
 
-test('assignment matrix: anyone assigns once triaged; only triagers and above assign before triage, which triages', async () => {
-  const privileged = ['triage', 'write', 'maintain', 'admin'];
-  for (const role of ['none', 'read', ...privileged]) {
-    for (const needsTriage of [false, true]) {
-      for (const command of ['/assign-me', '/assign @bob']) {
-        const f = fixture({ issues: [needsTriage ? untriaged() : issue(1)] });
-        f.state.permissions.set('carol', role);
-        await f.command(1, command, command === '/assign-me' ? 'carol' : 'carol');
-        const target = command === '/assign-me' ? 'carol' : 'bob';
-        const label = `${role} ${needsTriage ? 'untriaged' : 'triaged'} ${command}`;
-        const allowed = !needsTriage || privileged.includes(role);
-        assert.deepEqual(f.state.issues.get(1).assignees.map(a => a.login), allowed ? [target] : [], label);
-        assert.equal(hasNamed(1, f, config.assignedLabel), allowed, `${label}: Assigned label`);
-        assert.equal(hasNamed(1, f, config.needsTriageLabel), needsTriage && !allowed, `${label}: triage label`);
-        if (!allowed) assert.match(lastNote(f), /wait for a maintainer to triage/, label);
-      }
-    }
+test('maintainer status comes from the legacy permission field: triage reads as read, maintain as write', async () => {
+  for (const [role, maintainer] of [['read', false], ['triage', false], ['write', true], ['maintain', true], ['admin', true]]) {
+    const f = fixture({ issues: [issue(1)] });
+    f.state.permissions.set('carol', role);
+    await f.command(1, '/assign @bob', 'carol');
+    assert.deepEqual(f.state.issues.get(1).assignees.map(a => a.login), maintainer ? ['bob'] : [], role);
+    if (!maintainer) assert.match(lastNote(f), /Only maintainers can assign/, role);
   }
 });
 
-test('triage role is recognised through role_name even though the legacy permission reads as read', async () => {
-  const f = fixture({ issues: [untriaged()] });
-  f.state.permissions.set('tara', 'triage');
-  const { data } = await f.github.rest.repos.getCollaboratorPermissionLevel({ username: 'tara' });
-  assert.equal(data.permission, 'read');
-  assert.equal(data.role_name, 'triage');
-  await f.command(1, '/assign @bob', 'tara');
-  assert.deepEqual(f.state.issues.get(1).assignees, [user('bob')]);
-  // A triager is not a maintainer elsewhere: unassigning others stays maintainer-only.
-  await f.command(1, '/unassign @bob', 'tara');
-  assert.equal(f.state.issues.get(1).assignees.length, 1);
-});
-
-test('privileged assignment validates the target before triaging and leaves the issue untouched on refusal', async () => {
-  const f = fixture({ issues: [untriaged(1, { labels: [label(config.needsTriageLabel), label('good first issue')] }), ...[2, 3].map(n => issue(n, { labels: [label('good first issue')], assignees: [user('bob')] }))] });
-  await f.command(1, '/assign @bob', 'maintainer');
-  assert.equal(f.state.issues.get(1).assignees.length, 0);
-  assert.equal(hasNamed(1, f, config.needsTriageLabel), true, 'still untriaged');
-  assert.match(lastNote(f), /good first issue/);
-  const g = fixture({ issues: [untriaged(1), ...[2, 3, 4].map(n => issue(n, { assignees: [user('bob')] }))] });
-  await g.command(1, '/assign @bob', 'maintainer');
-  assert.equal(hasNamed(1, g, config.needsTriageLabel), true);
-  assert.match(lastNote(g), /3 active issue assignments/);
-});
-
-test('limits and closed issues apply to self-assignment and to assigning others alike', async () => {
-  const full = [2, 3, 4].map(n => issue(n, { assignees: [user('alice')] }));
-  for (const [command, login] of [['/assign-me', 'alice'], ['/assign @alice', 'bob']]) {
-    const f = fixture({ issues: [issue(1), ...full] });
-    await f.command(1, command, login);
-    assert.equal(f.state.issues.get(1).assignees.length, 0);
-    assert.match(lastNote(f), /3 active issue assignments/);
-    const closed = fixture({ issues: [issue(1, { state: 'closed' })] });
-    await closed.command(1, command, login);
-    assert.equal(closed.state.issues.get(1).assignees.length, 0);
-    assert.match(lastNote(closed), /closed/);
-  }
-  const beginner = fixture({ issues: [issue(1, { labels: [label('good first issue')] }), ...[2, 3].map(n => issue(n, { labels: [label('good first issue')], assignees: [user('alice')] }))] });
-  await beginner.command(1, '/assign-me');
-  assert.equal(beginner.state.issues.get(1).assignees.length, 0);
-  assert.match(lastNote(beginner), /good first issue/);
-});
-
-test('an issue that already has an assignee cannot be assigned to a second contributor', async () => {
-  const f = fixture({ issues: [issue(1, { assignees: [user('bob')], labels: [label(config.assignedLabel)] })] });
-  await f.command(1, '/assign-me', 'alice');
-  await f.command(1, '/assign @carol', 'maintainer');
-  assert.deepEqual(f.state.issues.get(1).assignees, [user('bob')]);
-  assert.match(lastNote(f), /already has an assignee/);
-});
-
-test('an assignee GitHub silently drops is neither reported assigned nor labelled, from every assigner', async () => {
-  for (const [login, command, needsTriage] of [['alice', '/assign-me', false], ['alice', '/assign @ghost', false], ['maintainer', '/assign @ghost', true], ['maintainer', '/assign-me', true]]) {
-    const f = fixture({ issues: [needsTriage ? untriaged() : issue(1)] });
-    f.github.rest.issues.addAssignees = async a => ({ data: structuredClone(f.state.issues.get(a.issue_number)) });
-    await f.command(1, command, login);
-    assert.deepEqual(f.state.issues.get(1).assignees, []);
-    assert.equal(hasNamed(1, f, config.assignedLabel), false);
-    assert.equal(hasNamed(1, f, config.needsTriageLabel), needsTriage, 'an unconfirmed assignment does not triage');
-    assert.match(lastNote(f), /GitHub did not assign .*username is correct.*Nothing was changed/s);
-    assert.doesNotMatch(lastNote(f), /, assigned\./);
-  }
-});
-
-test('a dropped assignee leaves other assignees and a correct label alone, and a stale response is re-fetched', async () => {
-  const f = fixture({ issues: [issue(1, { assignees: [user('bob')], labels: [label(config.assignedLabel)] })] });
-  f.github.rest.issues.addAssignees = async () => ({ data: { ...f.state.issues.get(1), assignees: [] } });
+test('an assignee GitHub silently drops is neither reported assigned nor labelled', async () => {
+  const f = fixture({ issues: [issue(1)] });
+  f.github.rest.issues.addAssignees = async a => ({ data: structuredClone(f.state.issues.get(a.issue_number)) });
   await f.command(1, '/assign @ghost', 'maintainer');
-  assert.deepEqual(f.state.issues.get(1).assignees, [user('bob')]);
-  assert.equal(hasNamed(1, f, config.assignedLabel), true);
+  assert.deepEqual(f.state.issues.get(1).assignees, []);
+  assert.equal(hasNamed(1, f, config.assignedLabel), false);
+  assert.match(lastNote(f), /GitHub did not assign ghost.*username is correct.*Nothing was changed/s);
+  assert.doesNotMatch(lastNote(f), /, assigned\./);
+});
+
+test('a stale assignment response is re-fetched, and a dropped assignee repairs a stale Assigned label', async () => {
   // The response lags behind the stored state: the live issue decides.
   const g = fixture({ issues: [issue(1)] });
   const add = g.github.rest.issues.addAssignees;
   g.github.rest.issues.addAssignees = async a => { await add(a); return { data: issue(1) }; };
-  await g.command(1, '/assign-me', 'alice');
+  await g.command(1, '/assign @alice', 'maintainer');
   assert.deepEqual(g.state.issues.get(1).assignees, [user('alice')]);
   assert.match(lastNote(g), /alice, assigned\./);
   // A stale Assigned label on an issue nobody holds is repaired, never kept.
@@ -2053,44 +1993,36 @@ test('a dropped assignee leaves other assignees and a correct label alone, and a
 });
 
 test('an assignment API failure changes nothing and a retry of the same comment completes it', async () => {
-  const f = fixture({ issues: [untriaged()] });
+  const f = fixture({ issues: [issue(1)] });
   const add = f.github.rest.issues.addAssignees;
   f.github.rest.issues.addAssignees = async () => { throw Object.assign(new Error('Service Unavailable'), { status: 503 }); };
   await assert.rejects(f.command(1, '/assign @bob', 'maintainer'), /Service Unavailable/);
-  assert.equal(hasNamed(1, f, config.needsTriageLabel), true);
+  assert.equal(f.state.issues.get(1).assignees.length, 0);
   assert.equal(hasNamed(1, f, config.assignedLabel), false);
   assert.equal(f.state.comments.get(1).filter(isBot).length, 0, 'no success is claimed');
   f.github.rest.issues.addAssignees = add;
   const comment = f.state.comments.get(1).find(c => c.body === '/assign @bob');
   await f.execute('issue_comment', { issue: issue(1), comment });
   assert.deepEqual(f.state.issues.get(1).assignees, [user('bob')]);
-  assert.equal(hasNamed(1, f, config.needsTriageLabel), false);
+  assert.equal(hasNamed(1, f, config.assignedLabel), true);
 });
 
-test('label failures after a confirmed assignment report the real state and a rerun repairs the Assigned label', async () => {
-  const f = fixture({ issues: [untriaged()] });
-  const remove = f.github.rest.issues.removeLabel;
-  f.github.rest.issues.removeLabel = async () => { throw Object.assign(new Error('label outage'), { status: 500 }); };
-  await assert.rejects(f.command(1, '/assign @bob', 'maintainer'), /label outage/);
-  assert.deepEqual(f.state.issues.get(1).assignees, [user('bob')]);
+test('a label failure after a confirmed assignment reports the real state and a rerun repairs the Assigned label', async () => {
+  const f = fixture({ issues: [issue(1)] });
+  const add = f.github.rest.issues.addLabels;
+  f.github.rest.issues.addLabels = async () => { throw Object.assign(new Error('label outage'), { status: 500 }); };
+  await assert.rejects(f.command(1, '/assign @alice', 'maintainer'), /label outage/);
+  assert.deepEqual(f.state.issues.get(1).assignees, [user('alice')]);
+  assert.equal(hasNamed(1, f, config.assignedLabel), false);
+  assert.match(lastNote(f), /alice, assigned\./);
+  f.github.rest.issues.addLabels = add;
+  await f.execute('issue_comment', { issue: issue(1), comment: f.state.comments.get(1).find(c => c.body === '/assign @alice') });
   assert.equal(hasNamed(1, f, config.assignedLabel), true);
-  assert.equal(hasNamed(1, f, config.needsTriageLabel), true);
-  assert.match(lastNote(f), /bob, assigned\..*could not be removed automatically/s);
-  f.github.rest.issues.removeLabel = remove;
-  const g = fixture({ issues: [issue(1)] });
-  const add = g.github.rest.issues.addLabels;
-  g.github.rest.issues.addLabels = async () => { throw Object.assign(new Error('label outage'), { status: 500 }); };
-  await assert.rejects(g.command(1, '/assign-me', 'alice'), /label outage/);
-  assert.deepEqual(g.state.issues.get(1).assignees, [user('alice')]);
-  assert.equal(hasNamed(1, g, config.assignedLabel), false);
-  g.github.rest.issues.addLabels = add;
-  await g.execute('issue_comment', { issue: issue(1), comment: g.state.comments.get(1).find(c => c.body === '/assign-me') });
-  assert.equal(hasNamed(1, g, config.assignedLabel), true);
-  assert.equal(g.state.mutations.filter(m => m[0] === 'assign').length, 1);
+  assert.equal(f.state.mutations.filter(m => m[0] === 'assign').length, 1);
 });
 
 test('repeated assignment commands assign once and answer honestly', async () => {
-  const f = fixture({ issues: [untriaged()] });
+  const f = fixture({ issues: [issue(1)] });
   const payload = await f.command(1, '/assign @bob', 'maintainer');
   await f.execute('issue_comment', payload);
   await f.execute('issue_comment', payload);
@@ -2100,52 +2032,6 @@ test('repeated assignment commands assign once and answer honestly', async () =>
   assert.match(lastNote(f), /already assigned/);
   assert.deepEqual(f.state.issues.get(1).assignees, [user('bob')]);
   assert.equal(f.state.issues.get(1).labels.filter(l => l.name === config.assignedLabel).length, 1);
-});
-
-test('simultaneous assignment commands, queued one at a time by the workflow concurrency group, leave one assignee', async () => {
-  const f = fixture({ issues: [issue(1)] });
-  const commands = [['/assign-me', 'alice'], ['/assign-me', 'bob'], ['/assign @carol', 'maintainer']];
-  for (const [body, login] of commands) await f.command(1, body, login);
-  assert.deepEqual(f.state.issues.get(1).assignees, [user('alice')]);
-  assert.equal(hasNamed(1, f, config.assignedLabel), true);
-  assert.equal(f.state.comments.get(1).filter(isBot).length, 3, 'each command is answered');
-  assert.equal(f.state.mutations.filter(m => m[0] === 'assign').length, 1);
-});
-
-test('GitHub UI assignment follows the same policy and never reverts a valid assignment', async () => {
-  const via = async (f, actor, target, role) => {
-    f.state.permissions.set(actor, role);
-    f.state.events.get(1).push({ id: 50, event: 'assigned', actor: user(actor), assignee: user(target), created_at: date(12) });
-    f.state.issues.get(1).assignees.push(user(target));
-    await f.execute('issues', { action: 'assigned', issue: structuredClone(f.state.issues.get(1)), assignee: user(target), sender: user(actor) });
-  };
-  const ok = fixture({ issues: [issue(1)] });
-  await via(ok, 'alice', 'alice', 'read');
-  assert.deepEqual(ok.state.issues.get(1).assignees, [user('alice')]);
-  assert.equal(hasNamed(1, ok, config.assignedLabel), true);
-  const other = fixture({ issues: [issue(1)] });
-  await via(other, 'alice', 'bob', 'read');
-  assert.deepEqual(other.state.issues.get(1).assignees, [user('bob')]);
-  const early = fixture({ issues: [untriaged()] });
-  await via(early, 'alice', 'alice', 'read');
-  assert.deepEqual(early.state.issues.get(1).assignees, []);
-  assert.match(lastNote(early), /wait for a maintainer to triage/);
-  for (const role of ['triage', 'write']) {
-    const priv = fixture({ issues: [untriaged()] });
-    await via(priv, 'tara', 'bob', role);
-    assert.deepEqual(priv.state.issues.get(1).assignees, [user('bob')]);
-    assert.equal(hasNamed(1, priv, config.needsTriageLabel), false, `${role} UI assignment triages`);
-    assert.equal(hasNamed(1, priv, config.assignedLabel), true);
-  }
-  const over = fixture({ issues: [issue(1), ...[2, 3, 4].map(n => issue(n, { assignees: [user('alice')] }))] });
-  await via(over, 'alice', 'alice', 'read');
-  assert.deepEqual(over.state.issues.get(1).assignees, []);
-  assert.match(lastNote(over), /3 active/);
-  // Unassignment in the UI drops the label.
-  const gone = fixture({ issues: [issue(1, { assignees: [user('alice')], labels: [label(config.assignedLabel)] })] });
-  gone.state.issues.get(1).assignees = [];
-  await gone.execute('issues', { action: 'unassigned', issue: issue(1), assignee: user('alice') });
-  assert.equal(hasNamed(1, gone, config.assignedLabel), false);
 });
 
 // Each pass: a reminder a week after the window starts, closure a week later, then the author reopens.

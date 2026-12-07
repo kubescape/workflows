@@ -6,52 +6,93 @@ const { execFileSync } = require('node:child_process');
 const { mkdtempSync, writeFileSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join, resolve } = require('node:path');
-const { fixture, issue, pr, user, label } = require('../.github/actions/contribution-policy/tests/fixture.cjs');
+const { fixture, DAY, epoch, date, issue, pr, user, label } = require('../.github/actions/contribution-policy/tests/fixture.cjs');
 const config = require('../.github/actions/contribution-policy/config.json');
 const root = resolve(__dirname, '..');
 const action = '.github/actions/contribution-policy';
 const ref = process.argv[2];
 const mode = process.argv[3];
-if (!ref || (mode && mode !== '--assignments') || process.argv.length > 4) throw new Error('Usage: node scripts/contribution-policy-proof.cjs REF [--assignments]');
+if (!ref || (mode && mode !== '--fixes') || process.argv.length > 4) throw new Error('Usage: node scripts/contribution-policy-proof.cjs REF [--fixes]');
 const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
 const sha = git('rev-parse', '--verify', `${ref}^{commit}`);
 const installed = git('ls-tree', sha, `${action}/policy.cjs`) !== '';
 const directory = mkdtempSync(join(tmpdir(), 'contribution-policy-proof-'));
 
-async function assignmentProof(policyRun) {
-  const scenarios = [
-    { name: 'self-assignment after triage', command: '/assign-me', actor: 'alice', needsTriage: false, assignees: ['alice'], message: /@alice, assigned\./ },
-    { name: 'self-assignment before triage', command: '/assign-me', actor: 'alice', needsTriage: true, assignees: [], message: /wait for a maintainer to triage/ },
-    { name: 'triager assigns before triage', command: '/assign @bob', actor: 'tara', role: 'triage', needsTriage: true, assignees: ['bob'], message: /@bob, assigned\./ },
-    { name: 'GitHub drops requested assignee', command: '/assign @ghost', actor: 'maintainer', needsTriage: false, assignees: [], dropped: true, message: /GitHub did not assign ghost/ },
-  ];
-  let passed = 0;
-  for (const scenario of scenarios) {
-    const f = fixture({ issues: [issue(1, { labels: scenario.needsTriage ? [label(config.needsTriageLabel)] : [] })], policyRun });
-    if (scenario.role) f.state.permissions.set(scenario.actor, scenario.role);
-    if (scenario.dropped) f.github.rest.issues.addAssignees = async a => ({ data: structuredClone(f.state.issues.get(a.issue_number)) });
-    await f.command(1, scenario.command, scenario.actor);
+// Policy checks are the approved assignment rules and must hold on every revision.
+// Fix scenarios assert the corrected assignment and closure behavior.
+async function fixesProof(policyRun) {
+  const runAt = (f, day, event = 'schedule', payload = {}) => { f.at(epoch + day * DAY); return f.execute(event, payload); };
+  const has = (item, name) => item.labels.some(l => l.name === name);
+  const botTexts = (f, n, pattern) => (f.state.comments.get(n) ?? []).filter(c => c.user.type === 'Bot' && pattern.test(c.body));
+  async function assignment({ command, actor, role, untriaged, dropped }) {
+    const f = fixture({ issues: [issue(1, { labels: untriaged ? [label(config.needsTriageLabel)] : [] })], policyRun });
+    if (role) f.state.permissions.set(actor, role);
+    if (dropped) f.github.rest.issues.addAssignees = async a => ({ data: structuredClone(f.state.issues.get(a.issue_number)) });
+    await f.command(1, command, actor);
     const current = f.state.issues.get(1);
-    const result = {
-      assignees: current.assignees.map(a => a.login),
-      assignedLabel: current.labels.some(l => l.name === config.assignedLabel),
-      needsTriage: current.labels.some(l => l.name === config.needsTriageLabel),
-    };
-    const note = f.state.comments.get(1).filter(c => c.user.type === 'Bot').at(-1)?.body ?? '';
-    console.log(`${scenario.name}: ${JSON.stringify(result)}`);
-    console.log(`bot: ${note.split('\n').slice(1).join('\n')}`);
+    const bot = botTexts(f, 1, /./).at(-1)?.body.split('\n').slice(1).join(' ') ?? '';
+    return { assignees: current.assignees.map(a => a.login), assignedLabel: has(current, config.assignedLabel), needsTriage: has(current, config.needsTriageLabel), bot };
+  }
+  // Alice's PR #10 fixes her issue #1. Changes were requested on day 1, so the PR is
+  // reminded on day 8 and closed for inactivity on day 15.
+  function inactivePR() {
+    const f = fixture({ day: 1, issues: [issue(1, { labels: [label(config.assignedLabel)], assignees: [user('alice')] })], prs: [pr(10)], policyRun });
+    f.state.events.get(1).push({ id: 9, event: 'assigned', assignee: user('alice'), created_at: date(1) });
+    f.state.reviews.set(10, [{ id: 1, user: user('maintainer'), state: 'CHANGES_REQUESTED', submitted_at: date(1), commit_id: f.state.prs.get(10).head.sha }]);
+    return f;
+  }
+  const none = { assignees: [], assignedLabel: false, needsTriage: false };
+  const scenarios = [
+    { group: 'policy', name: 'contributor /assign-me after triage', run: () => assignment({ command: '/assign-me', actor: 'alice' }), expect: none, bot: /Self-assignment is not allowed/ },
+    { group: 'policy', name: 'triager /assign @bob after triage', run: () => assignment({ command: '/assign @bob', actor: 'tara', role: 'triage' }), expect: none, bot: /Only maintainers can assign/ },
+    { group: 'policy', name: 'maintainer /assign @bob before triage', run: () => assignment({ command: '/assign @bob', actor: 'maintainer', untriaged: true }), expect: { ...none, needsTriage: true }, bot: /wait for a maintainer to triage/ },
+    { group: 'fix', name: 'maintainer /assign @ghost; GitHub drops the assignee', run: () => assignment({ command: '/assign @ghost', actor: 'maintainer', dropped: true }), expect: none, bot: /GitHub did not assign ghost/ },
+    {
+      group: 'fix', name: 'closure response still shows the PR open',
+      run: async () => {
+        const f = inactivePR();
+        await runAt(f, 8);
+        f.github.rest.pulls.update = async a => ({ data: { ...f.state.prs.get(a.pull_number), state: 'open' } });
+        const error = await runAt(f, 15).then(() => '', e => e.message);
+        return { pr: f.state.prs.get(10).state, assignees: f.state.issues.get(1).assignees.map(a => a.login), closureRecord: botTexts(f, 10, /stale-closure-/).length > 0, failureReported: /still open after the closure request/.test(error) };
+      },
+      expect: { pr: 'open', assignees: ['alice'], closureRecord: false, failureReported: true },
+    },
+    {
+      group: 'fix', name: 'second inactivity closure after the author reopens',
+      run: async () => {
+        const f = inactivePR();
+        await runAt(f, 8);
+        await runAt(f, 15);
+        f.state.prs.get(10).state = 'open';
+        f.state.events.set(10, [...(f.state.events.get(10) ?? []), { id: 1000, event: 'reopened', actor: user('alice'), created_at: date(17) }]);
+        await runAt(f, 17, 'pull_request_target', { action: 'reopened', pull_request: f.state.prs.get(10) });
+        await runAt(f, 24);
+        await runAt(f, 31);
+        return { pr: f.state.prs.get(10).state, explanations: botTexts(f, 10, /kubescape-policy:closure(?:-[\d-]+)? -->/).length };
+      },
+      expect: { pr: 'closed', explanations: 2 },
+    },
+  ];
+  const totals = { policy: [0, 0], fix: [0, 0] };
+  for (const scenario of scenarios) {
+    const { bot, ...result } = await scenario.run();
+    totals[scenario.group][1]++;
+    console.log(`[${scenario.group}] ${scenario.name}: ${JSON.stringify(result)}`);
+    if (bot !== undefined) console.log(`bot: ${bot}`);
     try {
-      assert.deepEqual(result, { assignees: scenario.assignees, assignedLabel: scenario.assignees.length > 0, needsTriage: scenario.needsTriage && scenario.assignees.length === 0 });
-      assert.match(note, scenario.message);
-      passed++;
+      assert.deepEqual(result, scenario.expect);
+      if (scenario.bot) assert.match(bot, scenario.bot);
+      totals[scenario.group][0]++;
       console.log('PASS');
     } catch (error) {
       if (!(error instanceof assert.AssertionError)) throw error;
-      console.log('FAIL: does not match the proposed assignment behavior');
+      console.log(scenario.group === 'policy' ? 'FAIL: differs from the approved assignment rules' : 'FAIL: does not match the corrected behavior');
     }
   }
-  console.log(`assignment scenarios: ${passed}/${scenarios.length} passed`);
-  if (passed !== scenarios.length) process.exitCode = 1;
+  console.log(`policy checks: ${totals.policy[0]}/${totals.policy[1]} passed`);
+  console.log(`fix scenarios: ${totals.fix[0]}/${totals.fix[1]} passed`);
+  if (totals.policy[0] !== totals.policy[1] || totals.fix[0] !== totals.fix[1]) process.exitCode = 1;
 }
 
 async function main() {
@@ -63,9 +104,9 @@ async function main() {
     policyRun = require(join(directory, 'policy.cjs')).run;
   }
   console.log(`revision=${sha} policy=${installed ? 'present' : 'absent'} mode=offline-mocked-api`);
-  if (mode === '--assignments') {
-    if (!installed) throw new Error('Assignment proof requires a revision containing the policy action');
-    return assignmentProof(policyRun);
+  if (mode === '--fixes') {
+    if (!installed) throw new Error('The --fixes proof requires a revision containing the policy action');
+    return fixesProof(policyRun);
   }
   const scenarios = [
     { name: 'assigned, triaged PR', issues: [issue(1, { assignees: [user('alice')] })], prs: [pr()], states: ['open'], check: 'success' },

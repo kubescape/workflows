@@ -27,10 +27,9 @@ function issueLinks(body, repository) {
   return [...links.values()];
 }
 
-// `triaged` is true when the assigner may triage the issue as part of assigning it.
-function assignmentProblem(issue, user, assignments, policy = config, triaged = false) {
+function assignmentProblem(issue, user, assignments, policy = config) {
   if (issue.state !== 'open') return 'This issue is closed.';
-  if (!triaged && hasLabel(issue, policy.needsTriageLabel)) return 'Please wait for a maintainer to triage this issue.';
+  if (hasLabel(issue, policy.needsTriageLabel)) return 'Please wait for a maintainer to triage this issue.';
   if (issue.assignees.length) return 'This issue already has an assignee. Please coordinate with them first.';
   const active = assignments.filter(i => !i.pull_request && i.state === 'open' && assignedTo(i, user));
   if (active.length >= policy.maxAssignments) return `You already have ${policy.maxAssignments} active issue assignments. Finish or release one first.`;
@@ -93,19 +92,13 @@ async function run({ github, context, core, start, now = Date.now() }) {
     try { await work(); } catch (error) { errors.push(new Error(`${description}: ${error.message}`, { cause: error })); }
   }
   const permissionCache = new Map();
-  async function permissionOf(login) {
+  async function maintainer(login) {
     if (!permissionCache.has(login)) {
       const { data } = await api.repos.getCollaboratorPermissionLevel({ ...repo, username: login });
-      permissionCache.set(login, { maintainer: ['admin', 'maintain', 'write'].includes(data.permission), role: data.role_name });
+      permissionCache.set(login, ['admin', 'maintain', 'write'].includes(data.permission));
     }
     return permissionCache.get(login);
   }
-  const maintainer = async login => (await permissionOf(login)).maintainer;
-  // The legacy `permission` field reports the triage role as read, so the role name decides.
-  const triager = async login => {
-    const { maintainer, role } = await permissionOf(login);
-    return maintainer || role === 'triage';
-  };
   const botComment = (comment, marker) => comment.user.login === BOT && comment.user.type === 'Bot' && comment.body?.startsWith(marker);
   async function say(number, key, text) {
     const marker = `<!-- kubescape-policy:${key} -->`;
@@ -195,11 +188,15 @@ async function run({ github, context, core, start, now = Date.now() }) {
     }
     const actor = comment.user.login;
     const manual = Boolean(match[2] || match[3]);
-    if (match[3] && !await maintainer(actor)) {
-      await say(number, key, 'Only maintainers can unassign other contributors.');
+    if (manual && !await maintainer(actor)) {
+      await say(number, key, 'Only maintainers can assign or unassign other contributors.');
       return;
     }
     const user = match[2] ?? match[3] ?? actor;
+    if (match[1] === 'assign-me' || (match[2] && sameUser(user, actor))) {
+      await say(number, key, 'Self-assignment is not allowed. Please ask another maintainer to assign you after triage.');
+      return;
+    }
     if (match[1].startsWith('unassign')) {
       const wasAssigned = assignedTo(await getIssue(number), user);
       if (wasAssigned) await unassign(number, user);
@@ -215,10 +212,7 @@ async function run({ github, context, core, start, now = Date.now() }) {
       await say(number, key, `@${user}, you are already assigned.`);
       return;
     }
-    // Anyone may assign once the issue is triaged. A maintainer or triager may
-    // also assign an untriaged issue, which triages it.
-    const triaging = hasLabel(issue, config.needsTriageLabel) && await triager(actor);
-    const problem = assignmentProblem(issue, user, await list(api.issues.listForRepo, { state: 'open', assignee: user }), config, triaging);
+    const problem = assignmentProblem(issue, user, await list(api.issues.listForRepo, { state: 'open', assignee: user }));
     if (problem) {
       await say(number, key, `@${actor}, ${problem}`);
       return;
@@ -229,12 +223,7 @@ async function run({ github, context, core, start, now = Date.now() }) {
       return;
     }
     await attempt(`Assigned label for #${number}`, () => addLabel(number, config.assignedLabel));
-    let note = '';
-    if (triaging) {
-      await attempt(`Triage label removal for #${number}`, () => removeLabel(number, config.needsTriageLabel));
-      if (hasLabel(await getIssue(number), config.needsTriageLabel)) note = ` The \`${config.needsTriageLabel}\` label could not be removed automatically; a maintainer should remove it.`;
-    }
-    await say(number, key, `@${user}, assigned.${note} Please share progress or open a linked draft PR. Without progress you will get a reminder after ${config.inactivityReminderDays} days, and the assignment may be released after ${config.inactivityExpiryDays} days, at least ${config.reminderToActionDays} days after that reminder. Use /unassign-me if you cannot continue.`);
+    await say(number, key, `@${user}, assigned. Please share progress or open a linked draft PR. Without progress you will get a reminder after ${config.inactivityReminderDays} days, and the assignment may be released after ${config.inactivityExpiryDays} days, at least ${config.reminderToActionDays} days after that reminder. Use /unassign-me if you cannot continue.`);
   }
   async function releaseClosedPR(pr) {
     if (pr.state !== 'closed' || pr.merged || time(pr.created_at) < startsAt || pr.user.type === 'Bot' || await maintainer(pr.user.login)) return;
@@ -672,13 +661,12 @@ async function run({ github, context, core, start, now = Date.now() }) {
       if (latest?.event === 'assigned' && time(latest.created_at) >= startsAt && sameUser(latest.actor?.login, payload.sender?.login)) {
         const actor = latest.actor.login;
         let problem = '';
-        // A maintainer or triager may assign an untriaged issue, which triages it.
-        const triaging = actor !== BOT && hasLabel(current, config.needsTriageLabel) && await triager(actor);
-        if (actor !== BOT) {
+        if (sameUser(actor, target)) problem = 'Self-assignment is not allowed. Please ask another maintainer to assign you.';
+        else if (actor !== BOT && !await maintainer(actor)) problem = 'Only maintainers can assign contributors.';
+        else if (actor !== BOT) {
           const assignments = await list(api.issues.listForRepo, { state: 'open', assignee: target });
-          problem = assignmentProblem({ ...current, assignees: [] }, target, assignments.filter(i => i.number !== number), config, triaging);
+          problem = assignmentProblem({ ...current, assignees: [] }, target, assignments.filter(i => i.number !== number));
         }
-        if (triaging && !problem) await attempt(`Triage label removal for #${number}`, () => removeLabel(number, config.needsTriageLabel));
         if (problem && await unassign(number, target, async () => (await latestAssignment(number, target))?.id === latest.id)) {
           synced = true; // unassign() already synchronized the label.
           await say(number, `assignment-${latest.id}`, `@${target}, ${problem}`);

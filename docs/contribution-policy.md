@@ -10,30 +10,24 @@ apply after activation, including to draft PRs.
 1. New issues receive `status: needs-triage`, except issues opened by a maintainer
    with write, maintain or admin permission. For other issues, a maintainer
    removes the label when it is ready for work.
-2. Read the issue and its prerequisites. Once `status: needs-triage` has been
-   removed, `/assign-me` and `/assign @user` are available to anyone, and while the
-   label is present only a maintainer or triager (triage, write, maintain or admin
-   role) can assign. Assigning removes the label after the assignment is confirmed.
-   `/unassign-me` releases your own assignment.
-
-   **Proposed, not yet approved:** allowing `/assign-me` after triage and letting
-   triagers use `/assign @user` before triage. The approved guide in
-   `kubescape/project-governance#41` still says self-assignment, including
-   `/assign-me`, is not allowed. Until a maintainer approves the change, treat that
-   guide as the current policy.
+2. Read the issue and its prerequisites, then ask a maintainer to assign you.
+   **Self-assignment is not allowed**, including `/assign-me` and a maintainer
+   assigning themselves. Wait for another maintainer to assign you before
+   starting. Creating an issue does not grant assignment rights; a maintainer
+   may assign its author after triage. `/unassign-me` remains available to release
+   your own assignment.
 3. A contributor can hold at most **three open issue assignments per repository**, including
    manually assigned issues. There is no open-PR limit. At most two of those
    assignments can carry any one of `good first issue` or `good second issue`.
-4. Maintainers with write, maintain or admin permission can use `/unassign @user`.
-   Every assignment requires an open issue, available capacity and no other
-   assignee; issues already assigned to someone else require coordination. The bot
-   confirms the assignment on the issue itself: when GitHub does not assign the user
-   (for example an unknown or ineligible username) it says so, adds no
-   label and changes nothing.
+4. Maintainers with write, maintain or admin permission can use `/assign @user`
+   and `/unassign @user`. Assignment requires completed triage and available
+   capacity. Issues already assigned to someone else require coordination. The bot
+   confirms the assignment on the issue itself: when GitHub does not assign the
+   user (for example an unknown or ineligible username) it says so and adds no
+   `📍 Assigned` label.
 5. The issue-assigned event also checks assignments made through GitHub's UI or
-   API against the same rules; an assignment that breaks them is reversed with an
-   explanation. A queued event does not undo a later valid assignment by another
-   maintainer. GitHub administrators
+   API. Self-assignment is reversed with an explanation. A queued event does not
+   undo a later valid assignment by another maintainer. GitHub administrators
    retain control of repository settings; this workflow enforces the process
    while enabled, rather than removing their platform permissions.
 
@@ -297,7 +291,7 @@ caller PRs. No network requests or real issue/PR mutations occur.
 | Invalid PR sharing a head with an exempt maintainer PR | Both open; no check | Both open; aggregate failure |
 
 Repeating the same event updates one check run rather than creating additional
-runs. The current shared suite passes 167 tests; the rollout generator passes four tests.
+runs. The current shared suite passes 162 tests; the rollout generator passes four tests.
 The proof script asserts the results and is also run in policy CI against HEAD.
 
 This is offline behavior evidence, not a Kubevuln pilot. GitHub token permissions,
@@ -305,32 +299,32 @@ fork behavior, event delivery and required-check rules must still be validated
 on Kubevuln after the proposal and workflow reviews. The same-head aggregate can
 block a valid sibling PR; maintainer acceptance of that tradeoff remains required.
 
-### Assignment changes in PR #113
+### Verified assignment and closure fixes
 
-The assignment proof runs the same four commands and mocked API responses against
-the reviewed `main` revision and the PR implementation:
+The `--fixes` proof runs the same commands, scheduled runs and mocked API responses
+against the reviewed `main` revision and the selected revision:
 
 ```sh
-node scripts/contribution-policy-proof.cjs b61b604ed57fe18a30a67f02a92e5a40f68ef920 --assignments
-node scripts/contribution-policy-proof.cjs HEAD --assignments
+node scripts/contribution-policy-proof.cjs b61b604ed57fe18a30a67f02a92e5a40f68ef920 --fixes
+node scripts/contribution-policy-proof.cjs HEAD --fixes
 ```
 
-| Scenario | Reviewed `main` | PR implementation |
+| Scenario | Reviewed `main` | Fixed implementation |
 | --- | --- | --- |
-| Contributor uses `/assign-me` after triage | Self-assignment denied | Contributor assigned; Assigned label added |
-| Contributor uses `/assign-me` before triage | Self-assignment denied | Asked to wait for triage; no assignment |
-| Triager uses `/assign @bob` before triage | Maintainer permission required | Bob assigned; needs-triage removed |
-| Maintainer uses `/assign @ghost`; API drops the assignee | Reports assigned and adds Assigned despite no assignee | Reports GitHub did not assign ghost; no Assigned label |
+| Contributor uses `/assign-me` after triage | Self-assignment denied | Self-assignment denied (unchanged) |
+| Triager uses `/assign @bob` after triage | Maintainer permission required | Maintainer permission required (unchanged) |
+| Maintainer uses `/assign @bob` before triage | Asked to wait for triage | Asked to wait for triage (unchanged) |
+| Maintainer uses `/assign @ghost`; GitHub drops the assignee | Reports assigned and adds `📍 Assigned` | Reports GitHub did not assign ghost; no label |
+| Closure response still shows the PR open | Writes a closure record; no failure | No record; assignment kept; failure reported |
+| Author reopens; the PR is closed for inactivity again | Second closure reuses the first explanation | Second closure gets its own explanation |
 
-The assertions check assignees, labels and bot responses against the proposed
-behavior: `main` reports `assignment scenarios: 0/4 passed` (exit 1); the PR
-reports `assignment scenarios: 4/4 passed` (exit 0). The untriaged contributor is
-rejected in both revisions, but the explanation changes. The existing Node suite
-passes 167 tests on the PR. CI runs the assignment proof against HEAD.
+The first three rows are the approved assignment rules; they pass on both
+revisions, so the fixes change no assignment policy. `main` reports
+`policy checks: 3/3 passed` and `fix scenarios: 0/3 passed` (exit 1); the fixed
+implementation reports `3/3` for both (exit 0). CI runs the proof against HEAD
+and checks that the baseline fails only the fix scenarios.
 
-These are offline fixtures, not live GitHub assignments. Maintainer approval for
-self-assignment after triage and triager assignment is still required, as raised
-in [the PR review](https://github.com/kubescape/workflows/pull/113#pullrequestreview-6171877432).
+These are offline fixtures, not live GitHub assignments or closures.
 
 ### API usage during scheduled checks
 
