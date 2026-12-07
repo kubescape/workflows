@@ -85,6 +85,10 @@ Summary and artifact steps run after test failure. A nonzero `go test` or
 `-count=1` so every run executes them. Existing race and coverage modes are
 preserved, as is the exclusion of `/e2e` packages.
 
+Set `REQUIRE_GO_LINT: true` when calling `go-basic-tests.yaml` to fail
+`Basic-Test` if golangci-lint reports an error. Coverage and PR reporting
+run before the job applies the lint result. The default is `false`.
+
 Both `go-basic-tests.yaml` and `incluster-comp-pr-created.yaml` accept two
 optional numeric inputs:
 
