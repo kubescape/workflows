@@ -128,7 +128,7 @@ maintainer-assigned contribution policy to Kubescape repositories. Each
 repository uses a small caller workflow pinned to a full reviewed commit of this
 repository. The three-assignment limit is **per repository**, not organization-wide.
 
-The action rejects self-assignment, checks issue triage and PR ownership, and
+The action applies the assignment rules, checks issue triage and PR ownership, and
 handles inactivity reminders and automatic closure. Repositories with issues
 disabled skip issue requirements but retain the stale requested-changes policy.
 Nothing executes contributor code with write permissions.
