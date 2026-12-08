@@ -88,8 +88,9 @@ async function run({ github, context, core, start, now = Date.now() }) {
     .filter(e => ['assigned', 'unassigned'].includes(e.event) && sameUser(e.assignee?.login, user))
     .sort((a, b) => b.id - a.id)[0];
   const errors = [];
+  // Reports a failure at the end of the run instead of stopping it; returns whether `work` succeeded.
   async function attempt(description, work) {
-    try { await work(); } catch (error) { errors.push(new Error(`${description}: ${error.message}`, { cause: error })); }
+    try { await work(); return true; } catch (error) { errors.push(new Error(`${description}: ${error.message}`, { cause: error })); return false; }
   }
   const permissionCache = new Map();
   async function maintainer(login) {
@@ -251,18 +252,90 @@ async function run({ github, context, core, start, now = Date.now() }) {
   // its author at that moment. Contributors cannot write or edit bot comments.
   const recordPrefix = '<!-- kubescape-policy:stale-closure-';
   const recordText = data => `<!-- policy-data ${JSON.stringify(data)} -->\nRecord for @${data.user}: closed by the policy bot for inactivity.`;
+  const byTime = (a, b) => time(a.created_at) - time(b.created_at) || (a.id ?? 0) - (b.id ?? 0);
+  // The PR's latest closure, if the bot made it.
+  const botClosure = timeline => {
+    const closed = timeline.filter(e => e.event === 'closed').sort(byTime).at(-1);
+    return closed?.actor?.login === BOT && closed.actor.type === 'Bot' ? closed : undefined;
+  };
+  // GitHub stamps a closure's closed_at and its timeline event together; records allow the same 5 seconds.
+  const sameClosure = (event, closedAt) => Math.abs(time(event.created_at) - time(closedAt)) <= 5000;
+  // Whether that same closure still stands. GitHub cannot make a comment conditional on the PR's
+  // state, so this is read immediately before writing; a reopening in between goes unnoticed.
+  const stillClosed = (number, closedAt) => async () => {
+    const current = await getPR(number);
+    return current.state === 'closed' && !current.merged && time(current.closed_at) === time(closedAt);
+  };
+  // The bot's record of `closedEvent`: it must name the PR's author and that very closure.
+  function closureRecord(discussion, user, closedEvent) {
+    for (const comment of discussion) {
+      const key = botComment(comment, recordPrefix) && comment.body.match(/^<!-- kubescape-policy:(stale-closure-[\d-]+) -->/)?.[1];
+      if (!key) continue;
+      let data;
+      try { data = JSON.parse(comment.body.match(/<!-- policy-data (\{.*\}) -->/)?.[1]); } catch { continue; }
+      if (data && sameUser(data.user, user) && Array.isArray(data.issues) && time(data.closed) > 0 &&
+        sameClosure(closedEvent, data.closed)) return { ...data, key };
+    }
+  }
+  const guide = '\n\nSee the [contribution guide](https://github.com/kubescape/project-governance/blob/main/CONTRIBUTING.md).';
+  const inactivityReason = `Closing because the requested changes received no response for ${config.inactivityExpiryDays} days, including ${config.reminderToActionDays} days after the reminder.\n\nTo continue, reopen this PR. If the linked issue is still open, triaged and unassigned, you are under the assignment limit and no other eligible PR exists for it, your assignment is restored automatically and a new response window starts (reminder after ${config.inactivityReminderDays} days, closure after ${config.inactivityExpiryDays}). Otherwise you will be told why; ask a maintainer to assign you, or coordinate with the current assignee.`;
+  // Hidden line on the check comment when its reasons close the PR, so a later run can
+  // point to that comment instead of recomputing reasons from state that may have changed.
+  const closingReasons = '<!-- kubescape-policy-closing-reasons -->';
+  const explanation = /^<!-- kubescape-policy:closure(?:-[\d-]+)? -->/;
+  // Posts `text` under `key` unless it exists, and never edits it. The workflow's concurrency
+  // group runs one policy run at a time, so no other run posts between this check and the write.
+  async function sayOnce(number, key, text, stillValid) {
+    const marker = `<!-- kubescape-policy:${key} -->`;
+    if ((await comments(number)).some(c => botComment(c, marker)) || !await stillValid()) return;
+    await api.issues.createComment({ ...repo, issue_number: number, body: `${marker}\n${text}` });
+  }
+  // Explains the PR's current closure if the bot made it, no explanation of it exists and the
+  // PR is still closed by it. An inactivity closure gets the exact explanation stored in its
+  // record. Any other closure links the check comment written for it before closing; without
+  // that comment the explanation says the reason could not be recovered.
+  async function explainClosure(number) {
+    const pr = await getPR(number);
+    if (pr.state !== 'closed' || pr.merged) return; // Reopened or merged: nothing to explain.
+    const timeline = await events(number);
+    const closedEvent = botClosure(timeline);
+    if (!closedEvent) return; // Closed by a person.
+    // Never matched to an older closure: a timeline that lags behind the PR is retried later.
+    if (!sameClosure(closedEvent, pr.closed_at)) throw new Error(`the timeline does not show the latest closure of #${number} yet`);
+    const closedAt = time(closedEvent.created_at);
+    const discussion = await comments(number);
+    // This closure's cycle starts at the last reopening before it. An explanation written since
+    // belongs to it, including one that earlier versions of this action posted just before closing.
+    const since = Math.max(0, ...timeline.filter(e => e.event === 'reopened' && byTime(e, closedEvent) < 0).map(e => time(e.created_at)));
+    if (discussion.some(c => c.user.login === BOT && c.user.type === 'Bot' && explanation.test(c.body ?? '') && time(c.updated_at ?? c.created_at) >= since)) return;
+    const record = closureRecord(discussion, pr.user.login, closedEvent);
+    // The check comment holds this closure's reasons only if it was last written in this cycle,
+    // within the hour before the closure; a reasons line left from an earlier attempt is ignored.
+    const check = discussion.find(c => botComment(c, '<!-- kubescape-policy:check -->') && c.body.includes(closingReasons) &&
+      time(c.updated_at) >= since && time(c.updated_at) <= closedAt && closedAt - time(c.updated_at) <= DAY / 24);
+    // Records written before records held the text get it from the current configuration.
+    const text = record ? (typeof record.explanation === 'string' ? record.explanation : `${inactivityReason}${guide}`)
+      : `${check ? `Closing because this PR does not meet the contribution policy. The reasons are in [the policy comment posted before the closure](${url}/pull/${number}#issuecomment-${check.id}).`
+        : 'This PR was closed by the contribution policy, but the reason could not be recovered. Please ask a maintainer for it before reopening.'}${guide}`;
+    await sayOnce(number, record ? record.key.replace('stale-', '') : `closure-${time(pr.closed_at)}`, text, stillClosed(number, pr.closed_at));
+  }
+  // A closed PR keeps the cleanup label until the bot's closure is explained and its author's
+  // assignments are released. Each step is retried independently by later runs.
+  async function finishClosure(number) {
+    const explained = await attempt(`Closure explanation for #${number}`, () => explainClosure(number));
+    const released = await attempt(`Assignment cleanup for #${number}`, async () => releaseClosedPR(await getPR(number)));
+    if (explained && released) await attempt(`Cleanup label for #${number}`, () => removeLabel(number, config.cleanupLabel));
+  }
   async function closePR(pr, reason, stillValid = async () => true, recordKey = '') {
     const canClose = async () => {
       const current = await getPR(pr.number);
       return current.state === 'open' && current.head.sha === pr.head.sha && current.body === pr.body && !hasLabel(current, config.pinnedLabel) && await stillValid(current);
     };
     if (!await canClose()) return;
-    // Durable retry marker: token-authored closes do not start another run.
+    // Durable retry marker until the closure is explained and its assignments released:
+    // token-authored closes do not start another run.
     await addLabel(pr.number, config.cleanupLabel);
-    // stale-closure-<request id>-<window start> records recovery data; the matching
-    // closure-<request id>-<window start> marker deduplicates that cycle's explanation.
-    await say(pr.number, recordKey ? recordKey.replace('stale-', '') : 'closure', `${reason}\n\nSee the [contribution guide](https://github.com/kubescape/project-governance/blob/main/CONTRIBUTING.md).`);
-    // Computed in memory: nothing about the record is visible until the PR is closed.
+    // Computed in memory: nothing about the closure is visible until the PR is closed.
     let record;
     if (recordKey) {
       record = { user: pr.user.login, issues: [], closed: null };
@@ -272,16 +345,31 @@ async function run({ github, context, core, start, now = Date.now() }) {
       }
     }
     if (!await canClose()) { await removeLabel(pr.number, config.cleanupLabel); return; }
-    const { data: closed } = await api.pulls.update({ ...repo, pull_number: pr.number, state: 'closed' });
+    let closed;
+    try { ({ data: closed } = await api.pulls.update({ ...repo, pull_number: pr.number, state: 'closed' })); } catch (error) {
+      // The request may have closed the PR even though its response was lost.
+      const current = await getPR(pr.number);
+      const event = current.state === 'closed' && botClosure(await events(pr.number));
+      if (!event || !sameClosure(event, current.closed_at)) throw error;
+      closed = current;
+    }
     if (closed.state !== 'closed') throw new Error(`#${pr.number} is still open after the closure request`);
-    // Written once, tied to this exact closure. If this write fails recovery is
-    // simply unavailable: reported, never unsafe.
-    if (record) await attempt(`Closure record for #${pr.number}`, () => say(pr.number, recordKey, recordText({ ...record, closed: closed.closed_at })));
+    // Explained only once GitHub confirms the closure, so a failed or cancelled closure leaves
+    // no closing message on an open PR. An inactivity closure uses its cycle's key,
+    // closure-<request id>-<window start>, matching its stale-closure record; any other closure
+    // is keyed by its closing time. If this fails, the cleanup label stays and a later run
+    // posts the explanation (explainClosure).
+    const text = `${reason}${guide}`;
+    const explained = await attempt(`Closure explanation for #${pr.number}`, () => sayOnce(pr.number,
+      recordKey ? recordKey.replace('stale-', '') : `closure-${time(closed.closed_at)}`, text, stillClosed(pr.number, closed.closed_at)));
+    // Written once, tied to this exact closure, with the explanation text so that a retry posts
+    // exactly this text. If this write fails recovery is simply unavailable: reported, never unsafe.
+    if (record) await attempt(`Closure record for #${pr.number}`, () => say(pr.number, recordKey, recordText({ ...record, closed: closed.closed_at, explanation: text })));
     // Keep the cached list consistent before checking duplicates or releasing
     // assignments. Do not paginate the entire repository after each closure.
     if (openPRSnapshot) openPRSnapshot = openPRSnapshot.filter(p => p.number !== pr.number);
     await releaseClosedPR(await getPR(pr.number));
-    await removeLabel(pr.number, config.cleanupLabel);
+    if (explained) await removeLabel(pr.number, config.cleanupLabel);
   }
   // Everything about one linked issue except duplicate detection, so a PR's
   // eligibility never depends on other PRs. `fetchIssue` decides whether triage
@@ -364,18 +452,14 @@ async function run({ github, context, core, start, now = Date.now() }) {
   async function recoverAssignment(pr, targets) {
     const user = pr.user.login;
     const timeline = await events(pr.number);
-    const byTime = (a, b) => time(a.created_at) - time(b.created_at) || (a.id ?? 0) - (b.id ?? 0);
-    const closedEvent = timeline.filter(e => e.event === 'closed').sort(byTime).at(-1);
     // The latest closure must be the bot's own, and the author must have reopened it afterwards.
-    if (!closedEvent || closedEvent.actor?.login !== BOT || closedEvent.actor?.type !== 'Bot') return false;
+    const closedEvent = botClosure(timeline);
+    if (!closedEvent) return false;
     const reopened = timeline.filter(e => e.event === 'reopened' && time(e.created_at) >= time(closedEvent.created_at)).sort(byTime).at(-1);
     if (!reopened || !sameUser(reopened.actor?.login, user)) return false;
     const discussion = await comments(pr.number);
-    const records = discussion.filter(c => c.user.login === BOT && c.user.type === 'Bot' && c.body?.startsWith(recordPrefix)).map(c => {
-      try { return JSON.parse(c.body.match(/<!-- policy-data (\{.*\}) -->/)?.[1]); } catch { return null; }
-    });
     // The record must name this author and this very closure (not an earlier cycle's).
-    const record = records.find(r => r && sameUser(r.user, user) && Array.isArray(r.issues) && time(r.closed) > 0 && Math.abs(time(r.closed) - time(closedEvent.created_at)) <= 5000);
+    const record = closureRecord(discussion, user, closedEvent);
     if (!record) return false;
     const key = `stale-recovery-${time(closedEvent.created_at)}`;
     // One attempt per closure: a repeated event, or a later unassignment by a maintainer, is never overridden.
@@ -468,8 +552,7 @@ async function run({ github, context, core, start, now = Date.now() }) {
     if (pr.state !== 'open') {
       if (pr.merged || time(pr.created_at) < startsAt || pr.user.type === 'Bot' || await maintainer(pr.user.login)) return;
       await addLabel(pr.number, config.cleanupLabel);
-      await releaseClosedPR(pr);
-      await removeLabel(pr.number, config.cleanupLabel);
+      await finishClosure(pr.number);
       return;
     }
     if (checkedHeads.has(pr.head.sha)) return;
@@ -501,7 +584,8 @@ async function run({ github, context, core, start, now = Date.now() }) {
         summary: results.map(r => `#${r.pr.number}: ${r.failures.length ? r.failures.join(' ') : 'Passed or exempt.'}`).join('\n\n').slice(0, 65000) || 'No open PRs remain on this commit.' } });
     for (const { pr: current, failures, closures } of results) {
       await attempt(`PR #${current.number} follow-up`, async () => {
-        if (failures.length) await say(current.number, 'check', failures.join('\n\n'));
+        // Written before any closure; if the closing explanation later fails, its retry links here.
+        if (failures.length) await say(current.number, 'check', `${failures.join('\n\n')}${closures.length ? `\n${closingReasons}` : ''}`);
         else if ((await comments(current.number)).some(c => botComment(c, '<!-- kubescape-policy:check -->'))) await say(current.number, 'check', 'The issue triage, assignment and duplicate PR checks now pass.');
         if (closures.length) {
           const reason = closures[0];
@@ -627,7 +711,7 @@ async function run({ github, context, core, start, now = Date.now() }) {
     if (reminderAt) await addLabel(pr.number, config.staleLabel);
     // Without a verifiable reviewed commit a push cannot be ruled out: do not close.
     if (!reminderAt || !state.known || !actionDue(state.windowStart, reminderAt)) return;
-    await closePR(pr, `Closing because the requested changes received no response for ${config.inactivityExpiryDays} days, including ${config.reminderToActionDays} days after the reminder.\n\nTo continue, reopen this PR. If the linked issue is still open, triaged and unassigned, you are under the assignment limit and no other eligible PR exists for it, your assignment is restored automatically and a new response window starts (reminder after ${config.inactivityReminderDays} days, closure after ${config.inactivityExpiryDays}). Otherwise you will be told why; ask a maintainer to assign you, or coordinate with the current assignee.`, async current => {
+    await closePR(pr, inactivityReason, async current => {
       const latest = await reviewState(current);
       return Boolean(latest && !latest.responded && latest.known && latest.request.id === state.request.id &&
         latest.windowStart === state.windowStart && actionDue(latest.windowStart, reminderAt) &&
@@ -718,12 +802,7 @@ async function run({ github, context, core, start, now = Date.now() }) {
     }
     for (const pr of remaining) await attempt(`PR #${pr.number} expiry`, () => expirePR(pr));
     const cleanup = await list(api.issues.listForRepo, { state: 'all', labels: config.cleanupLabel });
-    for (const item of cleanup.filter(i => i.pull_request)) {
-      await attempt(`PR #${item.number} assignment cleanup`, async () => {
-        await releaseClosedPR(await getPR(item.number));
-        await removeLabel(item.number, config.cleanupLabel);
-      });
-    }
+    for (const item of cleanup.filter(i => i.pull_request)) await finishClosure(item.number);
   }
   if (errors.length) throw new AggregateError(errors, errors.map(e => e.message).join('\n'));
   core.info('Contribution policy processing completed.');

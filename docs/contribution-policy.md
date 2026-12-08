@@ -131,8 +131,24 @@ inside the normal policy check, so duplicate PR detection still applies afterwar
 Closing an unmerged PR releases its author's linked fixing-issue assignments,
 unless another open linked PR by that author still uses the issue or the issue
 was reassigned after closure. Pre-rollout assignments and assignments with unknown
-start times are also preserved. Interrupted cleanup is retried using the
-`status: policy-release-pending` label. Other contributors' assignments are preserved.
+start times are also preserved. Other contributors' assignments are preserved.
+
+A PR the bot closes keeps `status: policy-release-pending` until its assignments are
+released and the closure is explained. The next scheduled run, or the next event on
+that PR, retries whatever is missing.
+
+- **One explanation per closure.** It is never edited. The workflow's concurrency group
+  runs one policy run at a time, so no other run can post an explanation in between.
+- **Posted only while the bot's closure stands.** The PR has not been reopened,
+  merged or closed again since.
+  - GitHub cannot make a comment conditional on the PR's state. A reopening in the
+    moment between the bot's last check and its comment still receives the
+    explanation.
+- **Inactivity closures** get the exact explanation they were closed with, which the
+  closure record stores.
+- **Other closures** link the policy comment written for them: after the last
+  reopening and within the hour before the closure. Without such a comment, the
+  explanation says that the reason could not be recovered.
 
 PRs by bots and maintainers are exempt from the contribution checks and automatic
 closure. Exemption uses GitHub account type and current repository permission,
@@ -160,7 +176,8 @@ dismissal of the request, and `📌 Pinned`, clear or prevent the stale state. B
 other users' comments, labels, titles and other metadata updates never reset the window
 or count as a response, and `updated_at` is not used. Reopening a PR starts a new window; only responses written after the reopening count.
 The state is rechecked immediately before closing. If the reviewed commit or the request
-time cannot be established, the PR is not closed.
+time cannot be established, the PR is not closed. The closing explanation is posted only
+after GitHub confirms the closure, so a failed or cancelled closure leaves no closing message.
 
 These checks run daily, so labels may take until the next scheduled run to update.
 Only reviewers with repository write, maintain or admin permission can trigger this
@@ -291,7 +308,7 @@ caller PRs. No network requests or real issue/PR mutations occur.
 | Invalid PR sharing a head with an exempt maintainer PR | Both open; no check | Both open; aggregate failure |
 
 Repeating the same event updates one check run rather than creating additional
-runs. The current shared suite passes 162 tests; the rollout generator passes four tests.
+runs. The current shared suite passes 178 tests; the rollout generator passes four tests.
 The proof script asserts the results and is also run in policy CI against HEAD.
 
 This is offline behavior evidence, not a Kubevuln pilot. GitHub token permissions,
