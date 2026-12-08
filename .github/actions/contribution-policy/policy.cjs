@@ -162,6 +162,12 @@ async function run({ github, context, core, start, now = Date.now() }) {
     await attempt(`Assigned label sync for #${number}`, () => syncAssignedLabel(number));
     return true;
   }
+  // Assigns and confirms the result: GitHub silently drops assignees it will not
+  // accept, so the response and, if needed, the live issue must show the user.
+  async function assign(number, user) {
+    const { data } = await api.issues.addAssignees({ ...repo, issue_number: number, assignees: [user] });
+    return assignedTo(data, user) || assignedTo(await getIssue(number), user);
+  }
   async function handleCommand(payload) {
     if (payload.issue.pull_request || payload.comment.user.type === 'Bot') return;
     // Read the current comment: queued runs must not execute an edited-away command.
@@ -177,7 +183,7 @@ async function run({ github, context, core, start, now = Date.now() }) {
     if ((await comments(number)).some(c => botComment(c, `<!-- kubescape-policy:${key} -->`))) {
       // A rerun after a partial failure must still repair the label for a release
       // that was already confirmed.
-      if (match[1].startsWith('unassign')) await syncAssignedLabel(number);
+      await syncAssignedLabel(number);
       return;
     }
     const actor = comment.user.login;
@@ -211,8 +217,12 @@ async function run({ github, context, core, start, now = Date.now() }) {
       await say(number, key, `@${actor}, ${problem}`);
       return;
     }
-    await api.issues.addAssignees({ ...repo, issue_number: number, assignees: [user] });
-    await addLabel(number, config.assignedLabel);
+    if (!await assign(number, user)) {
+      await attempt(`Assigned label sync for #${number}`, () => syncAssignedLabel(number));
+      await say(number, key, `@${actor}, GitHub did not assign ${user}. Check that the username is correct and that the user can be assigned in this repository. Nothing was changed.`);
+      return;
+    }
+    await attempt(`Assigned label for #${number}`, () => addLabel(number, config.assignedLabel));
     await say(number, key, `@${user}, assigned. Please share progress or open a linked draft PR. Without progress you will get a reminder after ${config.inactivityReminderDays} days, and the assignment may be released after ${config.inactivityExpiryDays} days, at least ${config.reminderToActionDays} days after that reminder. Use /unassign-me if you cannot continue.`);
   }
   async function releaseClosedPR(pr) {
@@ -249,7 +259,9 @@ async function run({ github, context, core, start, now = Date.now() }) {
     if (!await canClose()) return;
     // Durable retry marker: token-authored closes do not start another run.
     await addLabel(pr.number, config.cleanupLabel);
-    await say(pr.number, 'closure', `${reason}\n\nSee the [contribution guide](https://github.com/kubescape/project-governance/blob/main/CONTRIBUTING.md).`);
+    // stale-closure-<request id>-<window start> records recovery data; the matching
+    // closure-<request id>-<window start> marker deduplicates that cycle's explanation.
+    await say(pr.number, recordKey ? recordKey.replace('stale-', '') : 'closure', `${reason}\n\nSee the [contribution guide](https://github.com/kubescape/project-governance/blob/main/CONTRIBUTING.md).`);
     // Computed in memory: nothing about the record is visible until the PR is closed.
     let record;
     if (recordKey) {
@@ -261,6 +273,7 @@ async function run({ github, context, core, start, now = Date.now() }) {
     }
     if (!await canClose()) { await removeLabel(pr.number, config.cleanupLabel); return; }
     const { data: closed } = await api.pulls.update({ ...repo, pull_number: pr.number, state: 'closed' });
+    if (closed.state !== 'closed') throw new Error(`#${pr.number} is still open after the closure request`);
     // Written once, tied to this exact closure. If this write fails recovery is
     // simply unavailable: reported, never unsafe.
     if (record) await attempt(`Closure record for #${pr.number}`, () => say(pr.number, recordKey, recordText({ ...record, closed: closed.closed_at })));

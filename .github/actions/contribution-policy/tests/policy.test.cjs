@@ -582,7 +582,7 @@ test('author reply or pin during the closure comment prevents closure', async ()
     const comment = f.github.rest.issues.createComment;
     f.github.rest.issues.createComment = async args => {
       const result = await comment(args);
-      if (args.body.startsWith('<!-- kubescape-policy:closure -->')) {
+      if (args.body.startsWith('<!-- kubescape-policy:closure')) {
         if (change === 'reply') f.state.comments.get(10).push({ id: 999, user: user('alice'), body: 'Working on it', created_at: date(12) });
         else f.state.prs.get(10).labels.push(label(config.pinnedLabel));
       }
@@ -883,7 +883,7 @@ test('PR timeline: no reminder before day 7, one at day 7, no duplicate, no clos
   await runAt(f, ms(15));
   assert.equal(f.state.prs.get(10).state, 'closed');
   assert.equal(prReminders(f).length, 1);
-  assert.match(botTexts(f, 10, /kubescape-policy:closure -->/).at(-1).body, /reopen this PR\. If the linked issue is still open, triaged and unassigned.*restored automatically.*Otherwise you will be told why/s);
+  assert.match(botTexts(f, 10, /kubescape-policy:closure(?:-[\d-]+)? -->/).at(-1).body, /reopen this PR\. If the linked issue is still open, triaged and unassigned.*restored automatically.*Otherwise you will be told why/s);
   assert.equal(f.state.issues.get(1).assignees.length, 0);
 });
 
@@ -1037,7 +1037,7 @@ test('closure rechecks the latest state: a reply, new request or pin arriving mi
     const create = f.github.rest.issues.createComment;
     f.github.rest.issues.createComment = async args => {
       const result = await create(args);
-      if (args.body.startsWith('<!-- kubescape-policy:closure -->')) {
+      if (args.body.startsWith('<!-- kubescape-policy:closure')) {
         if (change === 'reply') f.state.comments.get(10).push({ id: 830, user: user('alice'), body: 'back', created_at: date(15) });
         if (change === 'push') f.state.prs.get(10).head.sha = 'd'.repeat(40);
         if (change === 'request') request(f, { id: 3, at: 15 });
@@ -1080,7 +1080,7 @@ test('repeated delivery and reruns of the same scheduled run are idempotent', as
   assert.equal(prReminders(g).length, 1);
   for (let n = 0; n < 2; n++) await runAt(g, ms(15));
   assert.equal(g.state.prs.get(10).state, 'closed');
-  assert.equal(botTexts(g, 10, /kubescape-policy:closure -->/).length, 1);
+  assert.equal(botTexts(g, 10, /kubescape-policy:closure(?:-[\d-]+)? -->/).length, 1);
 });
 
 test('simultaneously delivered runs never act before the policy allows', async () => {
@@ -1449,7 +1449,7 @@ test('reopening is refused when another valid PR already covers the issue', asyn
   f.state.prs.get(9).created_at = date(0.5);
   await reopen(f, ms(16));
   assert.equal(f.state.prs.get(10).state, 'closed');
-  assert.match(botTexts(f, 10, /kubescape-policy:closure -->/).at(-1).body, /open PR from a current assignee: #9/);
+  assert.match(botTexts(f, 10, /kubescape-policy:closure(?:-[\d-]+)? -->/).at(-1).body, /open PR from a current assignee: #9/);
   assert.equal(f.state.prs.get(9).state, 'open');
 });
 
@@ -1476,14 +1476,14 @@ test('a closed or untriaged issue keeps a reopened PR closed', async () => {
   untriaged.state.issues.get(1).assignees.push(user('alice'));
   await reopen(untriaged, ms(16));
   assert.equal(untriaged.state.prs.get(10).state, 'closed');
-  assert.match(botTexts(untriaged, 10, /kubescape-policy:closure -->/).at(-1).body, /needs maintainer triage/);
+  assert.match(botTexts(untriaged, 10, /kubescape-policy:closure(?:-[\d-]+)? -->/).at(-1).body, /needs maintainer triage/);
 });
 
 test('a PR closed for a different policy violation gets that violation, not the inactivity wording', async () => {
   const f = fixture({ day: 2, issues: [issue(1, { labels: [label(config.needsTriageLabel)], assignees: [user('alice')] })], prs: [pr()] });
   await f.execute('pull_request_target', { pull_request: pr() });
   assert.equal(f.state.prs.get(10).state, 'closed');
-  const first = botTexts(f, 10, /kubescape-policy:closure -->/).at(-1).body;
+  const first = botTexts(f, 10, /kubescape-policy:closure(?:-[\d-]+)? -->/).at(-1).body;
   assert.match(first, /needs maintainer triage/);
   assert.doesNotMatch(first, /no response|inactiv/i);
   f.state.issues.get(1).labels = [label(config.assignedLabel)];
@@ -1596,7 +1596,7 @@ test('duplicates: with several linked issues each issue is evaluated independent
   const f = fixture({ issues: [both(), issue(2, { labels: [label(config.assignedLabel)], assignees: [user('alice'), user('bob')] })], prs: [pr(10, { body: 'Fixes #1\nFixes #2' }), bobPR(11, { body: 'Fixes #2' })] });
   await openedEvent(f, 11);
   assert.equal(f.state.prs.get(11).state, 'closed');
-  assert.match(botTexts(f, 11, /kubescape-policy:closure -->/).at(-1).body, /Issue #2 already has an open PR from a current assignee: #10/);
+  assert.match(botTexts(f, 11, /kubescape-policy:closure(?:-[\d-]+)? -->/).at(-1).body, /Issue #2 already has an open PR from a current assignee: #10/);
   const g = fixture({ issues: [both(), issue(2, { labels: [label(config.assignedLabel)], assignees: [user('alice'), user('bob')] })], prs: [pr(10, { body: 'Fixes #1\nFixes #99' }), bobPR(11, { body: 'Fixes #2' })] });
   await openedEvent(g, 11);
   assert.equal(g.state.prs.get(11).state, 'open');
@@ -1885,7 +1885,7 @@ test('closing: a failed close leaves no record and no false claim; a later close
   const data = JSON.parse(records[0].body.match(/<!-- policy-data (\{.*\}) -->/)[1]);
   assert.equal(data.closed, f.state.prs.get(10).closed_at, 'tied to the closure');
   assert.doesNotMatch(records[0].body, /reopen/i, 'reopen instructions are only in the closure comment');
-  assert.equal(botTexts(f, 10, /kubescape-policy:closure -->/).length, 1);
+  assert.equal(botTexts(f, 10, /kubescape-policy:closure(?:-[\d-]+)? -->/).length, 1);
 });
 
 // Aggregate limits: nothing is assigned, notified or rolled back when the whole recovery cannot fit.
@@ -1950,4 +1950,148 @@ test('a refused self-assignment synchronizes the label exactly once, inside the 
   assert.deepEqual(f.state.issues.get(1).assignees, []);
   assert.equal(hasLabelNamed(f.state.issues.get(1), config.assignedLabel), false);
   assert.equal(readsAfterRelease, 2, 'one read by the single synchronization (label removal check included), none by a second one');
+});
+
+// -- Verified assignment and repeated stale closures ---------------------------------
+
+const hasNamed = (n, f, name) => hasLabelNamed(f.state.issues.get(n), name);
+const lastNote = (f, n = 1) => f.state.comments.get(n).filter(isBot).at(-1)?.body ?? '';
+
+test('maintainer status comes from the legacy permission field: triage reads as read, maintain as write', async () => {
+  for (const [role, maintainer] of [['read', false], ['triage', false], ['write', true], ['maintain', true], ['admin', true]]) {
+    const f = fixture({ issues: [issue(1)] });
+    f.state.permissions.set('carol', role);
+    await f.command(1, '/assign @bob', 'carol');
+    assert.deepEqual(f.state.issues.get(1).assignees.map(a => a.login), maintainer ? ['bob'] : [], role);
+    if (!maintainer) assert.match(lastNote(f), /Only maintainers can assign/, role);
+  }
+});
+
+test('an assignee GitHub silently drops is neither reported assigned nor labelled', async () => {
+  const f = fixture({ issues: [issue(1)] });
+  f.github.rest.issues.addAssignees = async a => ({ data: structuredClone(f.state.issues.get(a.issue_number)) });
+  await f.command(1, '/assign @ghost', 'maintainer');
+  assert.deepEqual(f.state.issues.get(1).assignees, []);
+  assert.equal(hasNamed(1, f, config.assignedLabel), false);
+  assert.match(lastNote(f), /GitHub did not assign ghost.*username is correct.*Nothing was changed/s);
+  assert.doesNotMatch(lastNote(f), /, assigned\./);
+});
+
+test('a stale assignment response is re-fetched, and a dropped assignee repairs a stale Assigned label', async () => {
+  // The response lags behind the stored state: the live issue decides.
+  const g = fixture({ issues: [issue(1)] });
+  const add = g.github.rest.issues.addAssignees;
+  g.github.rest.issues.addAssignees = async a => { await add(a); return { data: issue(1) }; };
+  await g.command(1, '/assign @alice', 'maintainer');
+  assert.deepEqual(g.state.issues.get(1).assignees, [user('alice')]);
+  assert.match(lastNote(g), /alice, assigned\./);
+  // A stale Assigned label on an issue nobody holds is repaired, never kept.
+  const h = fixture({ issues: [issue(1, { labels: [label(config.assignedLabel)] })] });
+  h.github.rest.issues.addAssignees = async () => ({ data: issue(1) });
+  await h.command(1, '/assign @ghost', 'maintainer');
+  assert.equal(hasNamed(1, h, config.assignedLabel), false);
+});
+
+test('an assignment API failure changes nothing and a retry of the same comment completes it', async () => {
+  const f = fixture({ issues: [issue(1)] });
+  const add = f.github.rest.issues.addAssignees;
+  f.github.rest.issues.addAssignees = async () => { throw Object.assign(new Error('Service Unavailable'), { status: 503 }); };
+  await assert.rejects(f.command(1, '/assign @bob', 'maintainer'), /Service Unavailable/);
+  assert.equal(f.state.issues.get(1).assignees.length, 0);
+  assert.equal(hasNamed(1, f, config.assignedLabel), false);
+  assert.equal(f.state.comments.get(1).filter(isBot).length, 0, 'no success is claimed');
+  f.github.rest.issues.addAssignees = add;
+  const comment = f.state.comments.get(1).find(c => c.body === '/assign @bob');
+  await f.execute('issue_comment', { issue: issue(1), comment });
+  assert.deepEqual(f.state.issues.get(1).assignees, [user('bob')]);
+  assert.equal(hasNamed(1, f, config.assignedLabel), true);
+});
+
+test('a label failure after a confirmed assignment reports the real state and a rerun repairs the Assigned label', async () => {
+  const f = fixture({ issues: [issue(1)] });
+  const add = f.github.rest.issues.addLabels;
+  f.github.rest.issues.addLabels = async () => { throw Object.assign(new Error('label outage'), { status: 500 }); };
+  await assert.rejects(f.command(1, '/assign @alice', 'maintainer'), /label outage/);
+  assert.deepEqual(f.state.issues.get(1).assignees, [user('alice')]);
+  assert.equal(hasNamed(1, f, config.assignedLabel), false);
+  assert.match(lastNote(f), /alice, assigned\./);
+  f.github.rest.issues.addLabels = add;
+  await f.execute('issue_comment', { issue: issue(1), comment: f.state.comments.get(1).find(c => c.body === '/assign @alice') });
+  assert.equal(hasNamed(1, f, config.assignedLabel), true);
+  assert.equal(f.state.mutations.filter(m => m[0] === 'assign').length, 1);
+});
+
+test('repeated assignment commands assign once and answer honestly', async () => {
+  const f = fixture({ issues: [issue(1)] });
+  const payload = await f.command(1, '/assign @bob', 'maintainer');
+  await f.execute('issue_comment', payload);
+  await f.execute('issue_comment', payload);
+  assert.equal(f.state.mutations.filter(m => m[0] === 'assign').length, 1);
+  assert.equal(f.state.comments.get(1).filter(isBot).length, 1);
+  await f.command(1, '/assign @bob', 'maintainer');
+  assert.match(lastNote(f), /already assigned/);
+  assert.deepEqual(f.state.issues.get(1).assignees, [user('bob')]);
+  assert.equal(f.state.issues.get(1).labels.filter(l => l.name === config.assignedLabel).length, 1);
+});
+
+// Each pass: a reminder a week after the window starts, closure a week later, then the author reopens.
+async function inactivityCycle(f, start) {
+  await runAt(f, ms(start + 7));
+  await runAt(f, ms(start + 14));
+}
+
+test('every inactivity closure of a recovered PR gets its own explanation, once, and recovery keeps working', async () => {
+  const f = staleClosedFixture();
+  await runAt(f, ms(8));
+  await runAt(f, ms(15));
+  const closures = () => botTexts(f, 10, /kubescape-policy:closure(?:-[\d-]+)? -->/);
+  const records = () => botTexts(f, 10, /kubescape-policy:stale-closure-/);
+  assert.equal(f.state.prs.get(10).state, 'closed');
+  assert.equal(closures().length, 1);
+  let reopened = 17;
+  for (let cycle = 2; cycle <= 3; cycle++) {
+    await reopen(f, ms(reopened));
+    assert.equal(f.state.prs.get(10).state, 'open', `cycle ${cycle} reopened`);
+    assert.deepEqual(assigneeNames(f), ['alice'], `cycle ${cycle} restored`);
+    await inactivityCycle(f, reopened);
+    assert.equal(f.state.prs.get(10).state, 'closed', `cycle ${cycle} closed`);
+    assert.equal(closures().length, cycle, `cycle ${cycle} has a fresh explanation`);
+    assert.equal(records().length, cycle);
+    assert.deepEqual(assigneeNames(f), []);
+    reopened += 16;
+  }
+  // Duplicate deliveries and reruns of the same closure add nothing.
+  for (const day of [reopened - 1, reopened]) await runAt(f, ms(day));
+  await f.execute('pull_request_target', { action: 'closed', pull_request: f.state.prs.get(10) });
+  assert.equal(closures().length, 3);
+  assert.equal(records().length, 3);
+  assert.equal(new Set(closures().map(c => c.body.split('\n')[0])).size, 3, 'distinct markers');
+  // The explanation marker is the record marker minus "stale-": closure-<request id>-<window start>.
+  const marker = c => c.body.split('\n')[0].match(/kubescape-policy:([\w-]+) -->/)[1];
+  assert.deepEqual(closures().map(marker), records().map(marker).map(key => key.replace('stale-', '')));
+  for (const key of closures().map(marker)) assert.match(key, /^closure-\d+-\d+$/);
+  await reopen(f, ms(reopened));
+  assert.deepEqual(assigneeNames(f), ['alice'], 'recovery after the third closure');
+});
+
+test('a failed closure is not reported as complete and its retry does not repeat the explanation', async () => {
+  const f = prFixture();
+  await runAt(f, ms(8));
+  const update = f.github.rest.pulls.update;
+  f.github.rest.pulls.update = async () => { throw Object.assign(new Error('Service Unavailable'), { status: 503 }); };
+  await quiet(runAt(f, ms(15)));
+  await quiet(runAt(f, ms(15, 3600e3)));
+  assert.equal(f.state.prs.get(10).state, 'open');
+  assert.equal(botTexts(f, 10, /Record for|stale-closure-/).length, 0);
+  assert.equal(f.state.issues.get(1).assignees.length, 1, 'assignment is not released');
+  // A response that does not show the PR closed is no closure either.
+  f.github.rest.pulls.update = async a => ({ data: { ...f.state.prs.get(a.pull_number), state: 'open' } });
+  await quiet(runAt(f, ms(15, 7200e3)));
+  assert.equal(botTexts(f, 10, /Record for|stale-closure-/).length, 0);
+  assert.equal(f.state.issues.get(1).assignees.length, 1);
+  f.github.rest.pulls.update = update;
+  await runAt(f, ms(16));
+  assert.equal(f.state.prs.get(10).state, 'closed');
+  assert.equal(botTexts(f, 10, /kubescape-policy:closure(?:-[\d-]+)? -->/).length, 1);
+  assert.equal(botTexts(f, 10, /stale-closure-/).length, 1);
 });

@@ -21,7 +21,10 @@ apply after activation, including to draft PRs.
    assignments can carry any one of `good first issue` or `good second issue`.
 4. Maintainers with write, maintain or admin permission can use `/assign @user`
    and `/unassign @user`. Assignment requires completed triage and available
-   capacity. Issues already assigned to someone else require coordination.
+   capacity. Issues already assigned to someone else require coordination. The bot
+   confirms the assignment on the issue itself: when GitHub does not assign the
+   user (for example an unknown or ineligible username) it says so and adds no
+   `📍 Assigned` label.
 5. The issue-assigned event also checks assignments made through GitHub's UI or
    API. Self-assignment is reversed with an explanation. A queued event does not
    undo a later valid assignment by another maintainer. GitHub administrators
@@ -100,6 +103,8 @@ issue from another contributor.
 **Automatic recovery after an inactivity closure.** When the bot closes a PR for
 inactivity it releases the author's assignment and writes a hidden record on the PR
 (the author, the fixing issues assigned at that moment, and the exact closure time).
+Every inactivity closure, including a second or third one after recoveries, gets its
+own explanation; reruns of the same closure never repeat it.
 If the **author** reopens that PR, the assignment is restored automatically, the
 `📍 Assigned` label is added back, and a new response window starts (any earlier
 reminder is ignored). This happens only when all of these hold, checked on the live
@@ -286,13 +291,40 @@ caller PRs. No network requests or real issue/PR mutations occur.
 | Invalid PR sharing a head with an exempt maintainer PR | Both open; no check | Both open; aggregate failure |
 
 Repeating the same event updates one check run rather than creating additional
-runs. The shared suite passes 153 tests; the rollout generator passes four tests.
+runs. The current shared suite passes 162 tests; the rollout generator passes four tests.
 The proof script asserts the results and is also run in policy CI against HEAD.
 
 This is offline behavior evidence, not a Kubevuln pilot. GitHub token permissions,
 fork behavior, event delivery and required-check rules must still be validated
 on Kubevuln after the proposal and workflow reviews. The same-head aggregate can
 block a valid sibling PR; maintainer acceptance of that tradeoff remains required.
+
+### Verified assignment and closure fixes
+
+The `--fixes` proof runs the same commands, scheduled runs and mocked API responses
+against the reviewed `main` revision and the selected revision:
+
+```sh
+node scripts/contribution-policy-proof.cjs b61b604ed57fe18a30a67f02a92e5a40f68ef920 --fixes
+node scripts/contribution-policy-proof.cjs HEAD --fixes
+```
+
+| Scenario | Reviewed `main` | Fixed implementation |
+| --- | --- | --- |
+| Contributor uses `/assign-me` after triage | Self-assignment denied | Self-assignment denied (unchanged) |
+| Triager uses `/assign @bob` after triage | Maintainer permission required | Maintainer permission required (unchanged) |
+| Maintainer uses `/assign @bob` before triage | Asked to wait for triage | Asked to wait for triage (unchanged) |
+| Maintainer uses `/assign @ghost`; GitHub drops the assignee | Reports assigned and adds `📍 Assigned` | Reports GitHub did not assign ghost; no label |
+| Closure response still shows the PR open | Writes a closure record; no failure | No record; assignment kept; failure reported |
+| Author reopens; the PR is closed for inactivity again | Second closure reuses the first explanation | Second closure gets its own explanation |
+
+The first three rows are the approved assignment rules; they pass on both
+revisions, so the fixes change no assignment policy. `main` reports
+`policy checks: 3/3 passed` and `fix scenarios: 0/3 passed` (exit 1); the fixed
+implementation reports `3/3` for both (exit 0). CI runs the proof against HEAD
+and checks that the baseline fails only the fix scenarios.
+
+These are offline fixtures, not live GitHub assignments or closures.
 
 ### API usage during scheduled checks
 
