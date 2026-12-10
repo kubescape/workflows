@@ -144,8 +144,16 @@ that PR, retries whatever is missing.
   - GitHub cannot make a comment conditional on the PR's state. A reopening in the
     moment between the bot's last check and its comment still receives the
     explanation.
-- **Inactivity closures** get the exact explanation they were closed with, which the
-  closure record stores.
+- **Only once the timeline shows the closure.** GitHub can report a PR as closed
+  before its timeline lists that closure, and only the timeline says who closed it.
+  Until the latest closed event matches the PR's closing time, the label stays and
+  later runs try again. The closure is never matched to an earlier one, and never
+  taken as a person's.
+- **Inactivity closures** get the exact explanation they were closed with.
+  Immediately before closing, the bot stores it in a hidden line of the PR's
+  reminder; if that write fails, the PR is not closed. The closure record stores it
+  too, so the explanation survives even if both comments written after the closure
+  fail.
 - **Other closures** link the policy comment written for them: after the last
   reopening and within the hour before the closure. Without such a comment, the
   explanation says that the reason could not be recovered.
@@ -308,7 +316,7 @@ caller PRs. No network requests or real issue/PR mutations occur.
 | Invalid PR sharing a head with an exempt maintainer PR | Both open; no check | Both open; aggregate failure |
 
 Repeating the same event updates one check run rather than creating additional
-runs. The current shared suite passes 178 tests; the rollout generator passes four tests.
+runs. The current shared suite passes 184 tests; the rollout generator passes four tests.
 The proof script asserts the results and is also run in policy CI against HEAD.
 
 This is offline behavior evidence, not a Kubevuln pilot. GitHub token permissions,
@@ -342,6 +350,29 @@ implementation reports `3/3` for both (exit 0). CI runs the proof against HEAD
 and checks that the baseline fails only the fix scenarios.
 
 These are offline fixtures, not live GitHub assignments or closures.
+
+### Closure explanations
+
+The `--closure` proof feeds the same inactive PR, scheduled runs and API failures to
+each revision. Alice's PR is reminded on day 8 and closed for inactivity on day 15.
+
+```sh
+node scripts/contribution-policy-proof.cjs 1d4c93ad482cc9b6498286c74b2fae3574430fbc --closure
+node scripts/contribution-policy-proof.cjs HEAD --closure
+```
+
+| Scenario | `main` (1d4c93a) | Fixed implementation |
+| --- | --- | --- |
+| Day 15: the close request fails | Closing message on the open PR | No closing message; assignment kept |
+| Day 15: the author replies while the closure is prepared | Closing message on the open PR | No closing message |
+| Day 15: the explanation fails; day 16: the timeline lists no closed event; day 17: it does | Explained once (posted before closing) | Label kept on day 16; explained once on day 17 |
+| Days 15-16: the explanation and the record both fail after the close; day 17: comments work | Explained once (posted before closing) | Label kept; explained once on day 17 with the exact text |
+
+`main` reports `closure scenarios: 2/4 passed` (exit 1): it explains before closing,
+so it fails the first two rows. The fixed implementation reports `4/4` (exit 0). The
+last two rows are failures that posting after the closure must survive; the first
+version of this change (ac13e41) reported `2/4`, failing those two. CI runs the proof
+against HEAD and checks that the baseline fails only the first two rows.
 
 ### API usage during scheduled checks
 

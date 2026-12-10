@@ -133,12 +133,14 @@ test('bot, maintainer and pre-rollout PRs remain exempt', async () => {
 
 test('closing one of two linked PRs does not release the active assignment', async () => {
   const f = fixture({ prs: [pr(10, { state: 'closed', closed_at: date(11) }), pr(11)] });
+  f.state.events.set(10, [{ id: 50, event: 'closed', actor: user('alice'), created_at: date(11) }]);
   await f.execute('pull_request_target', { pull_request: pr() });
   assert.deepEqual(f.state.issues.get(1).assignees, [user('alice')]);
 });
 
 test('old closure events cannot release a later reassignment', async () => {
   const f = fixture({ prs: [pr(10, { state: 'closed', closed_at: date(10) })] });
+  f.state.events.set(10, [{ id: 50, event: 'closed', actor: user('alice'), created_at: date(10) }]);
   f.state.events.set(1, [{ event: 'assigned', assignee: user('alice'), created_at: date(11) }]);
   await f.execute('pull_request_target', { pull_request: pr() });
   assert.equal(f.state.issues.get(1).assignees.length, 1);
@@ -549,6 +551,7 @@ test('pre-rollout or unknown assignments survive post-rollout PR closure', async
   for (const timeline of [[], [{ id: 1, event: 'assigned', assignee: user('alice'), created_at: date(-1) }]]) {
     const f = fixture({ prs: [pr(10, { state: 'closed', closed_at: date(11) })] });
     f.state.events.set(1, timeline);
+    f.state.events.set(10, [{ id: 50, event: 'closed', actor: user('alice'), created_at: date(11) }]);
     await f.execute('pull_request_target', { pull_request: pr() });
     assert.equal(f.state.issues.get(1).assignees.length, 1);
   }
@@ -1545,7 +1548,8 @@ test('duplicates: closing or editing the earlier PR revalidates the later one', 
   const f = fixture({ issues: [both()], prs: [pr(10), bobPR(11, { labels: [label(config.pinnedLabel)] })] });
   await f.execute('pull_request_target', { action: 'opened', pull_request: f.state.prs.get(11) });
   assert.equal(f.state.checkWrites.filter(w => w.head_sha === f.state.prs.get(11).head.sha).at(-1).conclusion, 'failure'); // pinned: fails but stays open
-  f.state.prs.get(10).state = 'closed';
+  Object.assign(f.state.prs.get(10), { state: 'closed', closed_at: date(12) });
+  f.state.events.set(10, [{ id: 50, event: 'closed', actor: user('alice'), created_at: date(12) }]);
   await f.execute('pull_request_target', { action: 'closed', pull_request: f.state.prs.get(10) });
   assert.equal(f.state.checkWrites.filter(w => w.head_sha === f.state.prs.get(11).head.sha).at(-1).conclusion, 'success');
   const g = fixture({ issues: [both()], prs: [pr(10), bobPR(11, { labels: [label(config.pinnedLabel)] })] });
@@ -2496,5 +2500,210 @@ test('a timeline that still shows an earlier bot closure is retried, not matched
   await runAt(f, ms(33));
   const records = botTexts(f, 10, /stale-closure-/);
   assert.deepEqual(explained(f).map(markerOf), records.map(markerOf).map(key => key.replace('stale-', '')));
+  assert.ok(!pendingCleanup(f));
+});
+
+// -- The timeline lags behind the closure, and both comments written after it fail --------
+// Lists #10's timeline without the events `hide` drops while `lag.on`: GitHub already reports
+// the PR closed, but its timeline does not show that closure yet.
+function timelineLag(f, hide = events => events.filter(e => e.event !== 'closed')) {
+  const timeline = f.github.rest.issues.listEventsForTimeline;
+  const lag = { on: true };
+  f.github.rest.issues.listEventsForTimeline = async args => {
+    const result = await timeline(args);
+    return lag.on && args.issue_number === 10 ? { data: hide(result.data) } : result;
+  };
+  return lag;
+}
+// From the moment GitHub confirms a closure of #10, every comment written on #10 fails while `outage.on`.
+function commentOutageAfterClose(f) {
+  const outage = { on: false, failed: [] };
+  const update = f.github.rest.pulls.update;
+  f.github.rest.pulls.update = async args => {
+    const result = await update(args);
+    if (args.pull_number === 10 && result.data.state === 'closed') outage.on = true;
+    return result;
+  };
+  const create = f.github.rest.issues.createComment;
+  f.github.rest.issues.createComment = async args => {
+    if (outage.on && args.issue_number === 10) {
+      outage.failed.push(markerOf(args));
+      throw Object.assign(new Error('Service Unavailable'), { status: 503 });
+    }
+    return create(args);
+  };
+  return outage;
+}
+const closingData = comment => JSON.parse(comment.body.match(/\n<!-- policy-closing (\{.*\}) -->$/)[1]);
+
+test('a closure the timeline does not list yet keeps the cleanup label, and is explained once it appears', async () => {
+  const control = staleClosedFixture();
+  await runAt(control, ms(8));
+  await runAt(control, ms(15));
+  const f = staleClosedFixture();
+  const outage = await closedUnexplained(f);
+  outage.on = false;
+  // GitHub reports #10 closed, but its timeline lists no closed event yet: who closed it is unknown.
+  const lag = timelineLag(f);
+  for (const day of [16, 17]) await assert.rejects(runAt(f, ms(day)), /the timeline does not show the latest closure of #10 yet/);
+  await assert.rejects(f.execute('pull_request_target', { action: 'edited', pull_request: f.state.prs.get(10) }), /does not show the latest closure of #10 yet/);
+  assert.equal(explained(f).length, 0, 'not explained while the actor is unknown');
+  assert.ok(pendingCleanup(f), 'the retry label stays');
+  lag.on = false;
+  await runAt(f, ms(18));
+  assert.deepEqual(explained(f).map(c => c.body), explained(control).map(c => c.body), 'explained once, with the closing text');
+  assert.ok(!pendingCleanup(f));
+  await runAt(f, ms(19));
+  assert.equal(explained(f).length, 1);
+});
+
+test('a timeline that still ends at an earlier closure by the author is retried, not read as her closing it', async () => {
+  // Alice closed and reopened #10 on days 3 and 4; the bot closed it on day 20. Its explanation was
+  // lost and the timeline still ends at Alice's closure.
+  const f = staleClosedFixture();
+  const bot = user('github-actions[bot]', 'Bot');
+  const text = 'Closing because the requested changes received no response.';
+  Object.assign(f.state.prs.get(10), { state: 'closed', closed_at: date(20), labels: [label(config.cleanupLabel)] });
+  f.state.events.set(10, [
+    { id: 4000, event: 'closed', actor: user('alice'), created_at: date(3) },
+    { id: 4001, event: 'reopened', actor: user('alice'), created_at: date(4) },
+    { id: 4002, event: 'closed', actor: bot, created_at: date(20) },
+  ]);
+  f.state.comments.set(10, [{ id: 4003, user: bot, created_at: date(20), updated_at: date(20),
+    body: `<!-- kubescape-policy:stale-closure-1-${ms(4)} -->\n<!-- policy-data ${JSON.stringify({ user: 'alice', issues: [1], closed: date(20), explanation: text })} -->\nRecord for @alice: closed by the policy bot for inactivity.` }]);
+  const lag = timelineLag(f, events => events.filter(e => e.id !== 4002));
+  await assert.rejects(runAt(f, ms(21)), /the timeline does not show the latest closure of #10 yet/);
+  assert.equal(explained(f).length, 0);
+  assert.ok(pendingCleanup(f), 'the retry label stays');
+  lag.on = false;
+  await runAt(f, ms(22));
+  assert.deepEqual(explained(f).map(c => c.body), [`<!-- kubescape-policy:closure-1-${ms(4)} -->\n${text}`]);
+  assert.ok(!pendingCleanup(f));
+});
+
+test('an inactivity closure whose explanation and record both fail is explained later with its exact text', async () => {
+  const control = staleClosedFixture();
+  await runAt(control, ms(8));
+  await runAt(control, ms(15));
+  const original = explained(control).map(c => c.body);
+  const f = staleClosedFixture();
+  await runAt(f, ms(8));
+  const outage = commentOutageAfterClose(f);
+  await assert.rejects(runAt(f, ms(15)), error => /Closure explanation for #10: Service Unavailable/.test(error.message) &&
+    /Closure record for #10: Service Unavailable/.test(error.message));
+  assert.equal(f.state.prs.get(10).state, 'closed');
+  assert.deepEqual(outage.failed.slice(0, 2), [`closure-1-${ms(1)}`, `stale-closure-1-${ms(1)}`], 'both comment writes failed');
+  assert.equal(explained(f).length + botTexts(f, 10, /stale-closure-/).length, 0, 'neither comment exists');
+  assert.ok(pendingCleanup(f));
+  await assert.rejects(runAt(f, ms(16)), /Closure explanation for #10: Service Unavailable/);
+  assert.ok(pendingCleanup(f), 'kept while the explanation is missing');
+  const order = [];
+  const create = f.github.rest.issues.createComment, edit = f.github.rest.issues.updateComment, remove = f.github.rest.issues.removeLabel;
+  f.github.rest.issues.createComment = async a => { const r = await create(a); if (explanationText(a)) order.push('explanation'); return r; };
+  f.github.rest.issues.updateComment = async a => { if (explanationText(a)) order.push('explanation edited'); return edit(a); };
+  f.github.rest.issues.removeLabel = async a => { if (a.issue_number === 10 && a.name === config.cleanupLabel) order.push('label removed'); return remove(a); };
+  outage.on = false;
+  // The configuration changes before the retry; the PR was closed with the earlier text.
+  const saved = config.inactivityExpiryDays;
+  config.inactivityExpiryDays = saved + 7;
+  try { await runAt(f, ms(17)); } finally { config.inactivityExpiryDays = saved; }
+  assert.deepEqual(explained(f).map(c => c.body), original, 'the exact explanation the PR was closed with');
+  assert.deepEqual(order, ['explanation', 'label removed'], 'the label goes only once everything is done');
+  assert.deepEqual(assigneeNames(f), [], 'the assignment was released');
+  await runAt(f, ms(18));
+  assert.equal(explained(f).length, 1, 'one explanation per closure');
+  assert.ok(!order.includes('explanation edited'), 'never edited');
+});
+const explanationText = args => args.issue_number === 10 && /^<!-- kubescape-policy:closure/.test(args.body);
+
+test('the inactivity explanation is stored on the reminder before closing, and the PR is not closed without it', async () => {
+  const f = staleClosedFixture();
+  await runAt(f, ms(8));
+  const [reminder] = prReminders(f);
+  const visible = reminder.body;
+  const order = [];
+  let failing = true;
+  const edit = f.github.rest.issues.updateComment, update = f.github.rest.pulls.update;
+  f.github.rest.issues.updateComment = async a => {
+    if (failing) throw Object.assign(new Error('Service Unavailable'), { status: 503 });
+    order.push(a.comment_id === reminder.id ? 'stored on the reminder' : 'other edit');
+    return edit(a);
+  };
+  f.github.rest.pulls.update = async a => { order.push('close'); return update(a); };
+  await assert.rejects(runAt(f, ms(15)), /PR #10 expiry: Service Unavailable/);
+  assert.equal(f.state.prs.get(10).state, 'open', 'not closed without the stored text');
+  assert.deepEqual(order, []);
+  assert.equal(explained(f).length + botTexts(f, 10, /stale-closure-/).length, 0);
+  assert.deepEqual(assigneeNames(f), ['alice']);
+  assert.ok(!pendingCleanup(f), 'the same run clears the label from the open PR');
+  failing = false;
+  await runAt(f, ms(16));
+  assert.deepEqual(order, ['stored on the reminder', 'close']);
+  assert.equal(f.state.prs.get(10).state, 'closed');
+  const [stored] = prReminders(f);
+  assert.equal(prReminders(f).length, 1);
+  assert.equal(stored.body.replace(/\n<!-- policy-closing \{.*\} -->$/, ''), visible, 'the visible reminder is unchanged');
+  assert.equal(closingData(stored).explanation, explained(f)[0].body.replace(/^<!-- [^\n]* -->\n/, ''));
+  assert.equal(closingData(stored).attempt, new Date(ms(16)).toISOString());
+});
+
+test('a stored inactivity text explains only the closure it was stored for', async () => {
+  // The day-15 inactivity attempt stores its text but its close fails. Later that day a maintainer
+  // unassigns Alice and the bot closes #10 for that instead; its own explanation fails.
+  for (const later of [30 * 60e3, 2 * 3600e3]) {
+    const f = staleClosedFixture();
+    await runAt(f, ms(8));
+    const update = f.github.rest.pulls.update;
+    f.github.rest.pulls.update = async () => { throw Object.assign(new Error('Service Unavailable'), { status: 503 }); };
+    await assert.rejects(runAt(f, ms(15)), /Service Unavailable/);
+    assert.equal(typeof closingData(prReminders(f)[0]).explanation, 'string', 'the attempt stored its text');
+    f.github.rest.pulls.update = update;
+    const outage = commentOutageAfterClose(f);
+    f.state.issues.get(1).assignees = [];
+    f.at(ms(15, later));
+    await assert.rejects(f.execute('issues', { action: 'unassigned', issue: f.state.issues.get(1), assignee: user('alice'), sender: user('maintainer') }), /Closure explanation for #10/);
+    assert.equal(f.state.prs.get(10).state, 'closed', `closed ${later / 60e3} minutes later`);
+    outage.on = false;
+    await runAt(f, ms(16));
+    const notes = explained(f);
+    assert.equal(notes.length, 1);
+    assert.match(notes[0].body, /does not meet the contribution policy/, `closed ${later / 60e3} minutes later`);
+    assert.doesNotMatch(notes[0].body, /no response/);
+  }
+  // A later inactivity closure of the reopened PR uses the text stored in its own cycle.
+  const g = staleClosedFixture();
+  await runAt(g, ms(8));
+  await runAt(g, ms(15));
+  await reopen(g, ms(17));
+  await runAt(g, ms(24));
+  const outage = commentOutageAfterClose(g);
+  await assert.rejects(runAt(g, ms(31)), /Closure record for #10: Service Unavailable/);
+  outage.on = false;
+  await runAt(g, ms(32));
+  const notes = explained(g);
+  assert.deepEqual(notes.map(markerOf), [`closure-1-${ms(1)}`, `closure-1-${ms(17)}`]);
+  assert.equal(notes[1].body.replace(/^.*\n/, ''), notes[0].body.replace(/^.*\n/, ''));
+  assert.ok(!pendingCleanup(g));
+});
+
+test('a close whose response is lost while the timeline lags is explained later with its exact text', async () => {
+  const control = staleClosedFixture();
+  await runAt(control, ms(8));
+  await runAt(control, ms(15));
+  const f = staleClosedFixture();
+  await runAt(f, ms(8));
+  const update = f.github.rest.pulls.update;
+  f.github.rest.pulls.update = async args => { await update(args); throw new Error('socket hang up'); };
+  const lag = timelineLag(f);
+  await assert.rejects(runAt(f, ms(15)), error => /PR #10 expiry: socket hang up/.test(error.message) &&
+    /does not show the latest closure of #10 yet/.test(error.message));
+  assert.equal(f.state.prs.get(10).state, 'closed');
+  assert.equal(explained(f).length + botTexts(f, 10, /stale-closure-/).length, 0, 'the closure cannot be confirmed yet');
+  assert.ok(pendingCleanup(f));
+  lag.on = false;
+  await runAt(f, ms(16));
+  assert.deepEqual(explained(f).map(c => c.body), explained(control).map(c => c.body));
+  assert.deepEqual(assigneeNames(f), []);
+  assert.equal(releaseNotices(f).length, 1);
   assert.ok(!pendingCleanup(f));
 });
