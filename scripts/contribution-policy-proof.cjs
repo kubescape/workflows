@@ -12,20 +12,21 @@ const root = resolve(__dirname, '..');
 const action = '.github/actions/contribution-policy';
 const ref = process.argv[2];
 const mode = process.argv[3];
-if (!ref || (mode && mode !== '--fixes') || process.argv.length > 4) throw new Error('Usage: node scripts/contribution-policy-proof.cjs REF [--fixes]');
+if (!ref || (mode && !['--fixes', '--assignment'].includes(mode)) || process.argv.length > 4) throw new Error('Usage: node scripts/contribution-policy-proof.cjs REF [--fixes|--assignment]');
 const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
 const sha = git('rev-parse', '--verify', `${ref}^{commit}`);
 const installed = git('ls-tree', sha, `${action}/policy.cjs`) !== '';
 const directory = mkdtempSync(join(tmpdir(), 'contribution-policy-proof-'));
 
-// Policy checks are the approved assignment rules and must hold on every revision.
-// Fix scenarios assert the corrected assignment and closure behavior.
-async function fixesProof(policyRun) {
+// --fixes asserts the corrected assignment and closure behavior.
+// --assignment: unchanged rules must hold on every revision; proposed rules are the
+// assignment policy change and differ from the earlier revision.
+async function scenarioProof(policyRun) {
   const runAt = (f, day, event = 'schedule', payload = {}) => { f.at(epoch + day * DAY); return f.execute(event, payload); };
   const has = (item, name) => item.labels.some(l => l.name === name);
   const botTexts = (f, n, pattern) => (f.state.comments.get(n) ?? []).filter(c => c.user.type === 'Bot' && pattern.test(c.body));
-  async function assignment({ command, actor, role, untriaged, dropped }) {
-    const f = fixture({ issues: [issue(1, { labels: untriaged ? [label(config.needsTriageLabel)] : [] })], policyRun });
+  async function assignment({ command, actor, role, untriaged, dropped, assignees = [] }) {
+    const f = fixture({ issues: [issue(1, { labels: untriaged ? [label(config.needsTriageLabel)] : [], assignees: assignees.map(login => user(login)) })], policyRun });
     if (role) f.state.permissions.set(actor, role);
     if (dropped) f.github.rest.issues.addAssignees = async a => ({ data: structuredClone(f.state.issues.get(a.issue_number)) });
     await f.command(1, command, actor);
@@ -42,10 +43,19 @@ async function fixesProof(policyRun) {
     return f;
   }
   const none = { assignees: [], assignedLabel: false, needsTriage: false };
-  const scenarios = [
-    { group: 'policy', name: 'contributor /assign-me after triage', run: () => assignment({ command: '/assign-me', actor: 'alice' }), expect: none, bot: /Self-assignment is not allowed/ },
-    { group: 'policy', name: 'triager /assign @bob after triage', run: () => assignment({ command: '/assign @bob', actor: 'tara', role: 'triage' }), expect: none, bot: /Only maintainers can assign/ },
-    { group: 'policy', name: 'maintainer /assign @bob before triage', run: () => assignment({ command: '/assign @bob', actor: 'maintainer', untriaged: true }), expect: { ...none, needsTriage: true }, bot: /wait for a maintainer to triage/ },
+  const assigned = login => ({ assignees: [login], assignedLabel: true, needsTriage: false });
+  const assignmentScenarios = [
+    { group: 'unchanged', name: 'contributor /assign-me before triage', run: () => assignment({ command: '/assign-me', actor: 'alice', untriaged: true }), expect: { ...none, needsTriage: true }, bot: /triage/ },
+    // Still refused; the earlier revision refuses for maintainer permission instead of triage.
+    { group: 'unchanged', name: 'contributor /assign @bob before triage', run: () => assignment({ command: '/assign @bob', actor: 'alice', untriaged: true }), expect: { ...none, needsTriage: true }, bot: /triage|Only maintainers can assign/ },
+    { group: 'unchanged', name: 'contributor /unassign @bob', run: () => assignment({ command: '/unassign @bob', actor: 'alice', assignees: ['bob'] }), expect: { assignees: ['bob'], assignedLabel: false, needsTriage: false }, bot: /Only .*maintainers can .*unassign/ },
+    { group: 'proposed', name: 'contributor /assign-me after triage', run: () => assignment({ command: '/assign-me', actor: 'alice' }), expect: assigned('alice'), bot: /@alice, assigned/ },
+    { group: 'proposed', name: 'contributor /assign @bob after triage', run: () => assignment({ command: '/assign @bob', actor: 'alice' }), expect: assigned('bob'), bot: /@bob, assigned/ },
+    { group: 'proposed', name: 'triager /assign @bob before triage', run: () => assignment({ command: '/assign @bob', actor: 'tara', role: 'triage', untriaged: true }), expect: assigned('bob'), bot: /@bob, assigned/ },
+    { group: 'proposed', name: 'maintainer /assign-me before triage', run: () => assignment({ command: '/assign-me', actor: 'maintainer', untriaged: true }), expect: assigned('maintainer'), bot: /@maintainer, assigned/ },
+    { group: 'proposed', name: 'triager /unassign @bob', run: () => assignment({ command: '/unassign @bob', actor: 'tara', role: 'triage', assignees: ['bob'] }), expect: none, bot: /released/ },
+  ];
+  const fixScenarios = [
     { group: 'fix', name: 'maintainer /assign @ghost; GitHub drops the assignee', run: () => assignment({ command: '/assign @ghost', actor: 'maintainer', dropped: true }), expect: none, bot: /GitHub did not assign ghost/ },
     {
       group: 'fix', name: 'closure response still shows the PR open',
@@ -74,25 +84,27 @@ async function fixesProof(policyRun) {
       expect: { pr: 'closed', explanations: 2 },
     },
   ];
-  const totals = { policy: [0, 0], fix: [0, 0] };
+  const scenarios = mode === '--assignment' ? assignmentScenarios : fixScenarios;
+  const groups = { unchanged: ['unchanged rules', 'FAIL: differs from the rules this change keeps'], proposed: ['proposed rules', 'FAIL: does not follow the proposed assignment rules'], fix: ['fix scenarios', 'FAIL: does not match the corrected behavior'] };
+  const totals = {};
   for (const scenario of scenarios) {
     const { bot, ...result } = await scenario.run();
-    totals[scenario.group][1]++;
+    const total = totals[scenario.group] ??= [0, 0];
+    total[1]++;
     console.log(`[${scenario.group}] ${scenario.name}: ${JSON.stringify(result)}`);
     if (bot !== undefined) console.log(`bot: ${bot}`);
     try {
       assert.deepEqual(result, scenario.expect);
       if (scenario.bot) assert.match(bot, scenario.bot);
-      totals[scenario.group][0]++;
+      total[0]++;
       console.log('PASS');
     } catch (error) {
       if (!(error instanceof assert.AssertionError)) throw error;
-      console.log(scenario.group === 'policy' ? 'FAIL: differs from the approved assignment rules' : 'FAIL: does not match the corrected behavior');
+      console.log(groups[scenario.group][1]);
     }
   }
-  console.log(`policy checks: ${totals.policy[0]}/${totals.policy[1]} passed`);
-  console.log(`fix scenarios: ${totals.fix[0]}/${totals.fix[1]} passed`);
-  if (totals.policy[0] !== totals.policy[1] || totals.fix[0] !== totals.fix[1]) process.exitCode = 1;
+  for (const [group, [passed, count]] of Object.entries(totals)) console.log(`${groups[group][0]}: ${passed}/${count} passed`);
+  if (Object.values(totals).some(([passed, count]) => passed !== count)) process.exitCode = 1;
 }
 
 async function main() {
@@ -104,9 +116,9 @@ async function main() {
     policyRun = require(join(directory, 'policy.cjs')).run;
   }
   console.log(`revision=${sha} policy=${installed ? 'present' : 'absent'} mode=offline-mocked-api`);
-  if (mode === '--fixes') {
-    if (!installed) throw new Error('The --fixes proof requires a revision containing the policy action');
-    return fixesProof(policyRun);
+  if (mode) {
+    if (!installed) throw new Error(`The ${mode} proof requires a revision containing the policy action`);
+    return scenarioProof(policyRun);
   }
   const scenarios = [
     { name: 'assigned, triaged PR', issues: [issue(1, { assignees: [user('alice')] })], prs: [pr()], states: ['open'], check: 'success' },
