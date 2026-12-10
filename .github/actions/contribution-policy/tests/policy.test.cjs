@@ -2213,3 +2213,105 @@ test('a failed closure is not reported as complete and its retry does not repeat
   assert.equal(botTexts(f, 10, /kubescape-policy:closure(?:-[\d-]+)? -->/).length, 1);
   assert.equal(botTexts(f, 10, /stale-closure-/).length, 1);
 });
+
+// -- Backlog triage, who a refusal addresses, and assignments in GitHub's UI ----------
+
+const viaUI = async (f, actor, target, role) => {
+  if (role) f.state.permissions.set(actor, role);
+  f.state.events.get(1).push({ id: 50, event: 'assigned', actor: user(actor), assignee: user(target), created_at: date(12) });
+  f.state.issues.get(1).assignees.push(user(target));
+  return f.execute('issues', { action: 'assigned', issue: structuredClone(f.state.issues.get(1)), assignee: user(target), sender: user(actor) });
+};
+const reply = f => lastNote(f).split('\n').slice(1).join('\n');
+
+test('issues opened before the rollout wait for triage before contributors can take them, and are never labelled', async () => {
+  const backlog = (author = 'reporter', events = []) => {
+    const f = fixture({ issues: [issue(1, { user: user(author), created_at: date(-30), updated_at: date(-30) })] });
+    f.state.events.set(1, events);
+    return f;
+  };
+  for (const body of ['/assign-me', '/assign @bob']) {
+    const f = backlog();
+    await f.command(1, body, 'alice');
+    assert.deepEqual(f.state.issues.get(1).assignees, [], body);
+    assert.equal(reply(f), '@alice, please wait for a triager or maintainer to triage this issue.');
+    assert.equal(hasNamed(1, f, config.needsTriageLabel), false, 'the backlog is not labelled');
+  }
+  // A contributor's own assignment through the API does not count as triage either.
+  const api = backlog();
+  await viaUI(api, 'alice', 'alice', 'read');
+  assert.deepEqual(api.state.issues.get(1).assignees, []);
+  assert.equal(reply(api), '@alice, please wait for a triager or maintainer to triage this issue.');
+  // A triager or maintainer may assign it, by command or in the UI, which triages it for later.
+  for (const role of ['triage', 'write']) {
+    const f = backlog();
+    f.state.permissions.set('tara', role);
+    await f.command(1, '/assign @bob', 'tara');
+    assert.deepEqual(f.state.issues.get(1).assignees, [user('bob')], role);
+    assert.equal(hasNamed(1, f, config.needsTriageLabel), false);
+    await f.command(1, '/unassign-me', 'bob');
+    await f.command(1, '/assign-me', 'alice');
+    assert.deepEqual(f.state.issues.get(1).assignees, [user('alice')], `${role}: triaged by the earlier assignment`);
+    const g = backlog();
+    await viaUI(g, 'tara', 'bob', role);
+    assert.deepEqual(g.state.issues.get(1).assignees, [user('bob')], `${role} UI`);
+  }
+  // Earlier triage: any assignment, a removed label, or a maintainer as the author.
+  for (const [name, f] of [
+    ['assigned before', backlog('reporter', [{ id: 1, event: 'assigned', assignee: user('carol'), actor: user('maintainer'), created_at: date(-20) }])],
+    ['label removed', backlog('reporter', [{ id: 1, event: 'unlabeled', label: label(config.needsTriageLabel), actor: user('maintainer'), created_at: date(-20) }])],
+    ['opened by a maintainer', backlog('maintainer')],
+  ]) {
+    await f.command(1, '/assign-me', 'alice');
+    assert.deepEqual(f.state.issues.get(1).assignees, [user('alice')], name);
+  }
+});
+
+test('a limit refusal names the assignee when someone else assigns, and speaks to you when you assign yourself', async () => {
+  const f = fixture({ issues: [issue(1), ...[2, 3, 4].map(n => issue(n, { assignees: [user('alice')] }))] });
+  await f.command(1, '/assign @alice', 'maintainer');
+  assert.deepEqual(f.state.issues.get(1).assignees, []);
+  assert.equal(reply(f), '@maintainer, this would give alice more than 3 active issue assignments. They need to finish or release one first.');
+  await f.command(1, '/assign-me', 'alice');
+  assert.equal(reply(f), '@alice, you already have 3 active issue assignments. Finish or release one first.');
+  const beginner = [label('good first issue')];
+  const g = fixture({ issues: [issue(1, { labels: beginner }), ...[2, 3].map(n => issue(n, { assignees: [user('alice')], labels: beginner }))] });
+  g.state.permissions.set('tara', 'triage');
+  await g.command(1, '/assign @alice', 'tara');
+  assert.equal(reply(g), '@tara, this would give alice more than 2 "good first issue" assignments. They need to finish or release one first.');
+  await g.command(1, '/assign-me', 'alice');
+  assert.equal(reply(g), '@alice, please finish or release an existing "good first issue" assignment first (limit: 2).');
+  // Refusals continue in lower case after the address.
+  const h = fixture({ issues: [untriaged(), issue(2, { assignees: [user('bob')] })] });
+  await h.command(1, '/assign-me', 'alice');
+  assert.equal(reply(h), '@alice, please wait for a triager or maintainer to triage this issue.');
+  await h.command(2, '/assign-me', 'alice');
+  assert.equal(lastNote(h, 2).split('\n')[1], '@alice, this issue already has an assignee. Please coordinate with them first.');
+});
+
+test('a UI assignment that cannot remove the triage label says so; a successful one stays silent as before', async () => {
+  const f = fixture({ issues: [untriaged(1, { user: user('alice') })] });
+  const remove = f.github.rest.issues.removeLabel;
+  f.github.rest.issues.removeLabel = async a => {
+    if (a.name === config.needsTriageLabel) throw Object.assign(new Error('label outage'), { status: 500 });
+    return remove(a);
+  };
+  await assert.rejects(viaUI(f, 'tara', 'alice', 'triage'), /Triage label removal for #1: label outage/);
+  assert.deepEqual(f.state.issues.get(1).assignees, [user('alice')]);
+  assert.equal(hasNamed(1, f, config.needsTriageLabel), true);
+  assert.equal(reply(f), '@alice, assigned. The `status: needs-triage` label could not be removed automatically; a triager or maintainer should remove it.');
+  const g = fixture({ issues: [untriaged(1, { user: user('alice') })] });
+  await viaUI(g, 'tara', 'alice', 'triage');
+  assert.equal(hasNamed(1, g, config.needsTriageLabel), false);
+  assert.equal((g.state.comments.get(1) ?? []).filter(isBot).length, 0);
+});
+
+test('in the UI a triager cannot add a second assignee, as with /assign; a maintainer still can', async () => {
+  for (const [role, kept] of [['triage', ['alice']], ['write', ['alice', 'bob']]]) {
+    const f = fixture({ issues: [issue(1, { assignees: [user('alice')], labels: [label(config.assignedLabel)] })] });
+    await viaUI(f, 'tara', 'bob', role);
+    assert.deepEqual(f.state.issues.get(1).assignees.map(a => a.login), kept, role);
+    if (role === 'triage') assert.equal(reply(f), '@bob, this issue already has an assignee. Please coordinate with them first.');
+    else assert.equal((f.state.comments.get(1) ?? []).filter(isBot).length, 0);
+  }
+});

@@ -27,20 +27,28 @@ function issueLinks(body, repository) {
   return [...links.values()];
 }
 
-// `triaged` is true when the assigner may triage the issue as part of assigning it.
-function assignmentProblem(issue, user, assignments, policy = config, triaged = false) {
+// `awaitsTriage`: the issue is not triaged yet. `triaging`: the assigner may triage it by
+// assigning. `self`: the assigner is the assignee, so limit problems are phrased to them.
+function assignmentProblem(issue, user, assignments, policy = config,
+  { awaitsTriage = hasLabel(issue, policy.needsTriageLabel), triaging = false, self = true } = {}) {
   if (issue.state !== 'open') return 'This issue is closed.';
-  if (!triaged && hasLabel(issue, policy.needsTriageLabel)) return 'Please wait for a triager or maintainer to triage this issue.';
+  if (awaitsTriage && !triaging) return 'Please wait for a triager or maintainer to triage this issue.';
   if (issue.assignees.length) return 'This issue already has an assignee. Please coordinate with them first.';
   const active = assignments.filter(i => !i.pull_request && i.state === 'open' && assignedTo(i, user));
-  if (active.length >= policy.maxAssignments) return `You already have ${policy.maxAssignments} active issue assignments. Finish or release one first.`;
+  if (active.length >= policy.maxAssignments) {
+    return self ? `You already have ${policy.maxAssignments} active issue assignments. Finish or release one first.`
+      : `this would give ${user} more than ${policy.maxAssignments} active issue assignments. They need to finish or release one first.`;
+  }
   for (const label of policy.beginnerLabels) {
     if (hasLabel(issue, label) && active.filter(i => hasLabel(i, label)).length >= policy.maxBeginnerAssignmentsPerLabel) {
-      return `Please finish or release an existing "${label}" assignment first (limit: ${policy.maxBeginnerAssignmentsPerLabel}).`;
+      return self ? `Please finish or release an existing "${label}" assignment first (limit: ${policy.maxBeginnerAssignmentsPerLabel}).`
+        : `this would give ${user} more than ${policy.maxBeginnerAssignmentsPerLabel} "${label}" assignments. They need to finish or release one first.`;
     }
   }
   return '';
 }
+// A reply that addresses a user continues in lower case: "@alice, please wait…".
+const addressed = (login, text) => `@${login}, ${text.charAt(0).toLowerCase()}${text.slice(1)}`;
 
 function changesRequested(reviews) {
   const latest = new Map();
@@ -159,6 +167,17 @@ async function run({ github, context, core, start, now = Date.now() }) {
     }
     return getIssue(number);
   }
+  // Whether assigning this issue still waits for triage. An issue opened since the rollout
+  // waits while it carries the label. Older issues never received the label and are not
+  // labelled now: they count as triaged once someone was assigned (the event `ignore`, being
+  // checked, does not count), the label was removed, or a maintainer opened them.
+  async function awaitsTriage(issue, ignore) {
+    if (hasLabel(issue, config.needsTriageLabel)) return true;
+    if (issue.pull_request || time(issue.created_at) >= startsAt) return false;
+    if ((await events(issue.number)).some(e => e.id !== ignore && (e.event === 'assigned' ||
+      (e.event === 'unlabeled' && e.label?.name === config.needsTriageLabel)))) return false;
+    return issue.user?.type !== 'User' || !await maintainer(issue.user.login);
+  }
   async function unassign(number, user, guard = async () => true, finalGuard = async () => true) {
     if (!await guard()) return false;
     const issue = await getIssue(number);
@@ -169,6 +188,7 @@ async function run({ github, context, core, start, now = Date.now() }) {
     await attempt(`Assigned label sync for #${number}`, () => syncAssignedLabel(number));
     return true;
   }
+  const labelLeft = `The \`${config.needsTriageLabel}\` label could not be removed automatically; a triager or maintainer should remove it.`;
   // Assigns and confirms the result: GitHub silently drops assignees it will not
   // accept, so the response and, if needed, the live issue must show the user.
   async function assign(number, user) {
@@ -216,10 +236,12 @@ async function run({ github, context, core, start, now = Date.now() }) {
     }
     // Anyone may assign once the issue is triaged. A maintainer or triager may
     // also assign an untriaged issue, which triages it.
-    const triaging = hasLabel(issue, config.needsTriageLabel) && await triager(actor);
-    const problem = assignmentProblem(issue, user, await list(api.issues.listForRepo, { state: 'open', assignee: user }), config, triaging);
+    const waiting = await awaitsTriage(issue);
+    const triaging = waiting && await triager(actor);
+    const problem = assignmentProblem(issue, user, await list(api.issues.listForRepo, { state: 'open', assignee: user }), config,
+      { awaitsTriage: waiting, triaging, self: sameUser(user, actor) });
     if (problem) {
-      await say(number, key, `@${actor}, ${problem}`);
+      await say(number, key, addressed(actor, problem));
       return;
     }
     if (!await assign(number, user)) {
@@ -231,7 +253,7 @@ async function run({ github, context, core, start, now = Date.now() }) {
     let note = '';
     if (triaging) {
       await attempt(`Triage label removal for #${number}`, () => removeLabel(number, config.needsTriageLabel));
-      if (hasLabel(await getIssue(number), config.needsTriageLabel)) note = ` The \`${config.needsTriageLabel}\` label could not be removed automatically; a maintainer should remove it.`;
+      if (hasLabel(await getIssue(number), config.needsTriageLabel)) note = ` ${labelLeft}`;
     }
     await say(number, key, `@${user}, assigned.${note} Please share progress or open a linked draft PR. Without progress you will get a reminder after ${config.inactivityReminderDays} days, and the assignment may be released after ${config.inactivityExpiryDays} days, at least ${config.reminderToActionDays} days after that reminder. Use /unassign-me if you cannot continue.`);
   }
@@ -671,16 +693,25 @@ async function run({ github, context, core, start, now = Date.now() }) {
       if (latest?.event === 'assigned' && time(latest.created_at) >= startsAt && sameUser(latest.actor?.login, payload.sender?.login)) {
         const actor = latest.actor.login;
         let problem = '';
-        // A maintainer or triager may assign an untriaged issue, which triages it.
-        const triaging = actor !== BOT && hasLabel(current, config.needsTriageLabel) && await triager(actor);
         if (actor !== BOT) {
+          // A maintainer or triager may assign an untriaged issue, which triages it.
+          const waiting = await awaitsTriage(current, latest.id);
+          const triaging = waiting && await triager(actor);
+          // Maintainers may add a second assignee in GitHub's UI, as before; anyone else must
+          // coordinate with the current assignee, exactly as with /assign.
+          const others = await maintainer(actor) ? [] : current.assignees.filter(a => !sameUser(a.login, target));
           const assignments = await list(api.issues.listForRepo, { state: 'open', assignee: target });
-          problem = assignmentProblem({ ...current, assignees: [] }, target, assignments.filter(i => i.number !== number), config, triaging);
+          problem = assignmentProblem({ ...current, assignees: others }, target, assignments.filter(i => i.number !== number), config,
+            { awaitsTriage: waiting, triaging });
+          if (triaging && !problem) {
+            await attempt(`Triage label removal for #${number}`, () => removeLabel(number, config.needsTriageLabel));
+            // The assignment stands either way; say so when triage could not be completed.
+            if (hasLabel(await getIssue(number), config.needsTriageLabel)) await say(number, `assignment-${latest.id}`, `@${target}, assigned. ${labelLeft}`);
+          }
         }
-        if (triaging && !problem) await attempt(`Triage label removal for #${number}`, () => removeLabel(number, config.needsTriageLabel));
         if (problem && await unassign(number, target, async () => (await latestAssignment(number, target))?.id === latest.id)) {
           synced = true; // unassign() already synchronized the label.
-          await say(number, `assignment-${latest.id}`, `@${target}, ${problem}`);
+          await say(number, `assignment-${latest.id}`, addressed(target, problem));
         }
       }
       if (!synced) await attempt(`Assigned label sync for #${number}`, () => syncAssignedLabel(number));

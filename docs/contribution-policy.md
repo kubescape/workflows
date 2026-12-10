@@ -18,6 +18,14 @@ apply after activation, including to draft PRs.
    A contributor's command on an untriaged issue is refused and changes nothing.
    The triage role is read from `role_name`, because the legacy `permission`
    field reports it as read.
+
+   Issues opened before the policy started never received the label, and the
+   bot does not add it. Such an issue counts as triaged once:
+   - someone has been assigned to it;
+   - a triager or maintainer has removed `status: needs-triage` from it; or
+   - a maintainer opened it.
+
+   Until then, only users with the triage role or higher can assign it.
 4. A contributor can hold at most **three open issue assignments per repository**,
    whoever assigns them. There is no open-PR limit and no limit on opening issues.
    At most two of those assignments can carry any one of `good first issue` or
@@ -29,10 +37,15 @@ apply after activation, including to draft PRs.
    assign the user (for example an unknown or ineligible username) it says so,
    adds no `📍 Assigned` label and leaves `status: needs-triage` in place.
 7. The issue-assigned event applies the same rules to assignments made through
-   GitHub's UI or API and reverses one that breaks them, with an explanation. A
-   queued event does not undo a later valid assignment. GitHub administrators
-   retain control of repository settings; this workflow enforces the process
-   while enabled, rather than removing their platform permissions.
+   GitHub's UI or API and reverses one that breaks them, with an explanation.
+   - Maintainers can still add a second assignee in GitHub's UI.
+   - A valid assignment made in the UI gets no reply. The exception is when it
+     could not remove `status: needs-triage`; the bot then says so.
+   - A queued event does not undo a later valid assignment.
+
+   GitHub administrators retain control of repository settings; this workflow
+   enforces the process while enabled, rather than removing their platform
+   permissions.
 
 The `📍 Assigned` label always mirrors the live assignee list: it is removed when
 the last assignee is removed (by `/unassign-me`, `/unassign @user`, the GitHub UI,
@@ -294,7 +307,7 @@ caller PRs. No network requests or real issue/PR mutations occur.
 | Invalid PR sharing a head with an exempt maintainer PR | Both open; no check | Both open; aggregate failure |
 
 Repeating the same event updates one check run rather than creating additional
-runs. The current shared suite passes 167 tests; the rollout generator passes four tests.
+runs. The current shared suite passes 171 tests; the rollout generator passes four tests.
 The proof script asserts the results and is also run in policy CI against HEAD.
 
 This is offline behavior evidence, not a Kubevuln pilot. GitHub token permissions,
