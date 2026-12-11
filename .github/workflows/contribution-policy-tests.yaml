@@ -34,6 +34,21 @@ jobs:
           node scripts/contribution-policy-proof.cjs df625673d52f8eac4a4619069e83b8b19cd61c8b
           node scripts/contribution-policy-proof.cjs HEAD
           node scripts/contribution-policy-proof.cjs HEAD --fixes
+          node scripts/contribution-policy-proof.cjs HEAD --closure
+      - name: Closure proof fails on the main baseline only where it explains before closing
+        run: |
+          baseline="$RUNNER_TEMP/closure-baseline.txt"
+          if node scripts/contribution-policy-proof.cjs 1d4c93ad482cc9b6498286c74b2fae3574430fbc --closure > "$baseline"; then
+            cat "$baseline"
+            echo 'The baseline unexpectedly passes the closure proof' >&2
+            exit 1
+          fi
+          cat "$baseline"
+          grep -q 'closure scenarios: 2/6 passed' "$baseline"
+          grep -A1 -F '[closure] day 15: the close request fails:' "$baseline" | grep -q '^FAIL'
+          grep -A1 -F '[closure] day 15: the author replies while the closure is prepared:' "$baseline" | grep -q '^FAIL'
+          grep -A1 -F "[closure] day 15: the author replies during the bot's last write before closing:" "$baseline" | grep -q '^FAIL'
+          grep -A1 -F "[closure] day 15: the author pushes during the bot's last write before closing:" "$baseline" | grep -q '^FAIL'
       - name: Fix proof fails on the main baseline only for the fixed behavior
         run: |
           baseline="$RUNNER_TEMP/baseline.txt"
