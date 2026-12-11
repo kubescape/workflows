@@ -44,9 +44,11 @@ jobs:
             exit 1
           fi
           cat "$baseline"
-          grep -q 'closure scenarios: 2/4 passed' "$baseline"
+          grep -q 'closure scenarios: 2/6 passed' "$baseline"
           grep -A1 -F '[closure] day 15: the close request fails:' "$baseline" | grep -q '^FAIL'
           grep -A1 -F '[closure] day 15: the author replies while the closure is prepared:' "$baseline" | grep -q '^FAIL'
+          grep -A1 -F "[closure] day 15: the author replies during the bot's last write before closing:" "$baseline" | grep -q '^FAIL'
+          grep -A1 -F "[closure] day 15: the author pushes during the bot's last write before closing:" "$baseline" | grep -q '^FAIL'
       - name: Fix proof fails on the main baseline only for the fixed behavior
         run: |
           baseline="$RUNNER_TEMP/baseline.txt"

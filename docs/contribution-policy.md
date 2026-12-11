@@ -150,10 +150,12 @@ that PR, retries whatever is missing.
   later runs try again. The closure is never matched to an earlier one, and never
   taken as a person's.
 - **Inactivity closures** get the exact explanation they were closed with.
-  Immediately before closing, the bot stores it in a hidden line of the PR's
-  reminder; if that write fails, the PR is not closed. The closure record stores it
-  too, so the explanation survives even if both comments written after the closure
-  fail.
+  Just before closing, the bot stores it in a hidden line of the PR's
+  reminder; if that write fails, the PR is not closed. The state is checked again
+  after that write: if the author replied or pushed meanwhile, the PR stays open,
+  keeps its assignments, and the hidden line is removed. The closure record stores
+  the text too, so the explanation survives even if both comments written after the
+  closure fail.
 - **Other closures** link the policy comment written for them: after the last
   reopening and within the hour before the closure. Without such a comment, the
   explanation says that the reason could not be recovered.
@@ -316,7 +318,7 @@ caller PRs. No network requests or real issue/PR mutations occur.
 | Invalid PR sharing a head with an exempt maintainer PR | Both open; no check | Both open; aggregate failure |
 
 Repeating the same event updates one check run rather than creating additional
-runs. The current shared suite passes 184 tests; the rollout generator passes four tests.
+runs. The current shared suite passes 187 tests; the rollout generator passes four tests.
 The proof script asserts the results and is also run in policy CI against HEAD.
 
 This is offline behavior evidence, not a Kubevuln pilot. GitHub token permissions,
@@ -367,12 +369,17 @@ node scripts/contribution-policy-proof.cjs HEAD --closure
 | Day 15: the author replies while the closure is prepared | Closing message on the open PR | No closing message |
 | Day 15: the explanation fails; day 16: the timeline lists no closed event; day 17: it does | Explained once (posted before closing) | Label kept on day 16; explained once on day 17 |
 | Days 15-16: the explanation and the record both fail after the close; day 17: comments work | Explained once (posted before closing) | Label kept; explained once on day 17 with the exact text |
+| Day 15: the author replies during the bot's last write before closing | Closing message on the open PR | Stays open; no close request; assignment kept; no stored text |
+| Day 15: the author pushes during the bot's last write before closing | Closing message on the open PR | Stays open; no close request; assignment kept; no stored text |
 
-`main` reports `closure scenarios: 2/4 passed` (exit 1): it explains before closing,
-so it fails the first two rows. The fixed implementation reports `4/4` (exit 0). The
-last two rows are failures that posting after the closure must survive; the first
-version of this change (ac13e41) reported `2/4`, failing those two. CI runs the proof
-against HEAD and checks that the baseline fails only the first two rows.
+`main` reports `closure scenarios: 2/6 passed` (exit 1): it explains before closing,
+so it fails the first two and the last two rows. The fixed implementation reports `6/6`
+(exit 0). Rows three and four are failures that posting after the closure must survive;
+the first version of this change (ac13e41) failed them. In the last two rows the bot's
+last write before closing is the hidden closing text on the reminder, and the state is
+checked again after it; 02b48f9 did not check again and closed the PR. CI runs the proof
+against HEAD and checks that the baseline fails only the rows where it explains before
+closing.
 
 ### API usage during scheduled checks
 

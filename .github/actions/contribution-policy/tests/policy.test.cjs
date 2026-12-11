@@ -2707,3 +2707,89 @@ test('a close whose response is lost while the timeline lags is explained later 
   assert.equal(releaseNotices(f).length, 1);
   assert.ok(!pendingCleanup(f));
 });
+
+// -- The author replies or pushes while the closing text is being stored --------------------
+// Alice's PR #10 is reminded on day 8. On day 15 she replies or pushes while the bot stores the
+// closing text on that reminder. Close requests are counted.
+async function changedWhileStoring(change) {
+  const f = staleClosedFixture();
+  await runAt(f, ms(8));
+  const [reminder] = prReminders(f);
+  const closes = [];
+  const update = f.github.rest.pulls.update, edit = f.github.rest.issues.updateComment;
+  f.github.rest.pulls.update = async a => { closes.push(a.pull_number); return update(a); };
+  const injected = { done: false };
+  f.github.rest.issues.updateComment = async a => {
+    if (!injected.done && a.comment_id === reminder.id && /\n<!-- policy-closing /.test(a.body)) {
+      injected.done = true;
+      if (change === 'reply') f.state.comments.get(10).push({ id: 990, user: user('alice'), body: 'Pushing the fix tonight', created_at: date(15) });
+      else f.state.prs.get(10).head.sha = 'b'.repeat(40);
+    }
+    return edit(a);
+  };
+  return { f, reminder, visible: reminder.body, closes, injected };
+}
+
+test('an author reply or push while the closing text is stored leaves the PR open with its assignments', async () => {
+  for (const change of ['reply', 'push']) {
+    const { f, visible, closes, injected } = await changedWhileStoring(change);
+    await runAt(f, ms(15));
+    assert.ok(injected.done, `${change} arrived during the reminder update`);
+    assert.equal(f.state.prs.get(10).state, 'open', change);
+    assert.deepEqual(closes, [], `${change}: no close request`);
+    assert.deepEqual(assigneeNames(f), ['alice'], change);
+    assert.equal(releaseNotices(f).length, 0, change);
+    assert.ok(!pendingCleanup(f), `${change}: the cleanup label is removed`);
+    assert.equal(prReminders(f)[0].body, visible, `${change}: the stored text is removed`);
+    assert.equal(explained(f).length + botTexts(f, 10, /stale-closure-/).length, 0, change);
+    // The PR now waits for review: later runs neither close it nor explain anything.
+    await runAt(f, ms(16));
+    await runAt(f, ms(30));
+    assert.equal(f.state.prs.get(10).state, 'open', change);
+    assert.deepEqual(closes, [], change);
+    assert.deepEqual(assigneeNames(f), ['alice'], change);
+    assert.equal(explained(f).length, 0, change);
+  }
+});
+
+test('text stored for a closure that was called off never explains a later closure', async () => {
+  // Called off on day 15 by Alice's reply or push. Thirty minutes later a maintainer unassigns her
+  // and the bot closes #10 for that instead, but its explanation fails, and the check comment may
+  // be lost too.
+  for (const change of ['reply', 'push']) {
+    for (const checkLost of [false, true]) {
+      const name = `${change}, check comment ${checkLost ? 'lost' : 'kept'}`;
+      const { f } = await changedWhileStoring(change);
+      await runAt(f, ms(15));
+      assert.equal(f.state.prs.get(10).state, 'open', name);
+      const outage = commentOutageAfterClose(f);
+      f.state.issues.get(1).assignees = [];
+      f.at(ms(15, 30 * 60e3));
+      await assert.rejects(f.execute('issues', { action: 'unassigned', issue: f.state.issues.get(1), assignee: user('alice'), sender: user('maintainer') }), /Closure explanation for #10/);
+      assert.equal(f.state.prs.get(10).state, 'closed', name);
+      if (checkLost) f.state.comments.set(10, f.state.comments.get(10).filter(c => !c.body.startsWith('<!-- kubescape-policy:check -->')));
+      outage.on = false;
+      await runAt(f, ms(16));
+      const notes = explained(f);
+      assert.equal(notes.length, 1, name);
+      assert.doesNotMatch(notes[0].body, /no response/, name);
+      assert.match(notes[0].body, checkLost ? /reason could not be recovered/ : /does not meet the contribution policy/, name);
+      assert.ok(!pendingCleanup(f), name);
+    }
+  }
+});
+
+test('if the stored text cannot be removed, the PR still stays open and the run clears the cleanup label', async () => {
+  const { f, reminder, closes } = await changedWhileStoring('reply');
+  const edit = f.github.rest.issues.updateComment;
+  f.github.rest.issues.updateComment = async a => {
+    if (a.comment_id === reminder.id && !/\n<!-- policy-closing /.test(a.body)) throw Object.assign(new Error('Service Unavailable'), { status: 503 });
+    return edit(a);
+  };
+  await assert.rejects(runAt(f, ms(15)), /PR #10 expiry: Service Unavailable/);
+  assert.equal(f.state.prs.get(10).state, 'open');
+  assert.deepEqual(closes, []);
+  assert.deepEqual(assigneeNames(f), ['alice']);
+  assert.equal(explained(f).length + botTexts(f, 10, /stale-closure-/).length, 0);
+  assert.ok(!pendingCleanup(f), 'the same run clears the label from the open PR');
+});

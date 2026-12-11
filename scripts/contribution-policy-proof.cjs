@@ -97,7 +97,8 @@ async function fixesProof(policyRun) {
 
 // Closure scenarios: whatever fails around a bot closure, the PR gets no closing message while it
 // is open, and once closed it is explained exactly once with the text it was closed with. The
-// cleanup label stays until then.
+// cleanup label stays until then. An author who responds while the closure is prepared keeps the
+// PR open and the assignment.
 async function closureProof(policyRun) {
   const runAt = (f, day) => { f.at(epoch + day * DAY); return f.execute('schedule').then(() => '', e => e.message); };
   const has = (item, name) => item.labels.some(l => l.name === name);
@@ -179,6 +180,32 @@ async function closureProof(policyRun) {
       },
       expect: explainedOnce,
     },
+    ...['replies', 'pushes'].map(change => ({
+      name: `day 15: the author ${change} during the bot's last write before closing`,
+      run: async () => {
+        const f = await inactivePR();
+        const addLabels = f.github.rest.issues.addLabels, create = f.github.rest.issues.createComment, edit = f.github.rest.issues.updateComment, update = f.github.rest.pulls.update;
+        let preparing = false;
+        let closeRequests = 0;
+        // The first comment written on #10 once the closure is being prepared: the reminder update on
+        // revisions that store the closing text there, the closing message on those that post it first.
+        const respond = () => {
+          if (!preparing) return;
+          preparing = false;
+          if (change === 'replies') f.state.comments.get(10).push({ id: 901, user: user('alice'), body: 'Pushing the fix tonight', created_at: date(15) });
+          else f.state.prs.get(10).head.sha = 'b'.repeat(40);
+        };
+        f.github.rest.issues.addLabels = async a => { const r = await addLabels(a); if (a.issue_number === 10 && a.labels.includes(config.cleanupLabel)) preparing = true; return r; };
+        f.github.rest.issues.createComment = async a => { if (a.issue_number === 10) respond(); return create(a); };
+        f.github.rest.issues.updateComment = async a => { if ((f.state.comments.get(10) ?? []).some(c => c.id === a.comment_id)) respond(); return edit(a); };
+        f.github.rest.pulls.update = async a => { if (a.state === 'closed') closeRequests++; return update(a); };
+        await runAt(f, 15);
+        const pull = f.state.prs.get(10);
+        return { pr: pull.state, closeRequests, assignees: f.state.issues.get(1).assignees.map(a => a.login), closingMessages: closingMessages(f).length,
+          storedText: (f.state.comments.get(10) ?? []).some(c => c.user.type === 'Bot' && c.body.includes('\n<!-- policy-closing ')), pendingLabel: has(pull, config.cleanupLabel) };
+      },
+      expect: { pr: 'open', closeRequests: 0, assignees: ['alice'], closingMessages: 0, storedText: false, pendingLabel: false },
+    })),
   ];
   let passed = 0;
   for (const scenario of scenarios) {

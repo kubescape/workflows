@@ -299,6 +299,13 @@ async function run({ github, context, core, start, now = Date.now() }) {
     const data = JSON.stringify({ attempt: new Date(now).toISOString(), explanation: text });
     await api.issues.updateComment({ ...repo, comment_id: reminder.id, body: `${reminder.body.replace(closingLine, '')}\n<!-- policy-closing ${data} -->` });
   }
+  // Removes the text stored for an attempt that did not close, so it never explains a later closure.
+  async function clearClosingText(number, cycle) {
+    const reminder = (await comments(number)).find(c => botComment(c, `${reminderPrefix}${cycle} -->`));
+    if (reminder && closingLine.test(reminder.body)) {
+      await api.issues.updateComment({ ...repo, comment_id: reminder.id, body: reminder.body.replace(closingLine, '') });
+    }
+  }
   // The most recently stored closing text among the reminders that `fit`, with its cycle.
   function storedClosingText(discussion, fit) {
     for (const comment of discussion.filter(c => botComment(c, reminderPrefix) && fit(c)).sort((a, b) => written(b) - written(a))) {
@@ -388,9 +395,18 @@ async function run({ github, context, core, start, now = Date.now() }) {
     }
     if (!await canClose()) { await removeLabel(pr.number, config.cleanupLabel); return; }
     const text = `${reason}${guide}`;
-    // Hidden on the reminder and written last before closing, so a cancelled closure leaves no
-    // visible trace. If it cannot be stored the PR is not closed, and a later run tries again.
-    if (cycle) await storeClosingText(pr.number, cycle, text);
+    if (cycle) {
+      // Hidden on the reminder, so a cancelled closure leaves no visible trace. If it cannot be
+      // stored the PR is not closed, and a later run tries again.
+      await storeClosingText(pr.number, cycle, text);
+      // The author may reply or push while the text is stored: check again immediately before
+      // closing. A PR that no longer qualifies stays open and keeps its assignments.
+      if (!await canClose()) {
+        await clearClosingText(pr.number, cycle);
+        await removeLabel(pr.number, config.cleanupLabel);
+        return;
+      }
+    }
     let closed;
     try { ({ data: closed } = await api.pulls.update({ ...repo, pull_number: pr.number, state: 'closed' })); } catch (error) {
       // The request may have closed the PR even though its response was lost.
