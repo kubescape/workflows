@@ -98,7 +98,8 @@ async function fixesProof(policyRun) {
 // Closure scenarios: whatever fails around a bot closure, the PR gets no closing message while it
 // is open, and once closed it is explained exactly once with the text it was closed with. The
 // cleanup label stays until then. An author who responds while the closure is prepared keeps the
-// PR open and the assignment.
+// PR open and the assignment. Text stored for an attempt that did not close never explains a later
+// closure for another reason, even when its removal failed.
 async function closureProof(policyRun) {
   const runAt = (f, day) => { f.at(epoch + day * DAY); return f.execute('schedule').then(() => '', e => e.message); };
   const has = (item, name) => item.labels.some(l => l.name === name);
@@ -130,6 +131,27 @@ async function closureProof(policyRun) {
       labelDroppedUnexplained: dropped, pendingLabel: has(pull, config.cleanupLabel) };
   }
   const explainedOnce = { pr: 'closed', explanations: 1, sameTextAsUndisturbed: true, labelDroppedUnexplained: false, pendingLabel: false };
+  const storedText = /\n<!-- policy-closing /;
+  // Forty minutes after the day-15 run, a maintainer marks issue #1 for triage again and the bot closes
+  // #10 for that; every comment on #10 fails once it is closed. The check comment is then deleted and the
+  // explanation is retried within the hour and on day 16. The inactivity reason, and the assignment
+  // recovery it promises, must never explain this closure.
+  async function closedLaterForAnotherReason(f) {
+    const update = f.github.rest.pulls.update, create = f.github.rest.issues.createComment;
+    let outage = false;
+    f.github.rest.pulls.update = async a => { const r = await update(a); if (a.pull_number === 10 && r.data.state === 'closed') outage = true; return r; };
+    f.github.rest.issues.createComment = async a => { if (outage && a.issue_number === 10) throw unavailable(); return create(a); };
+    f.state.issues.get(1).labels.push(label(config.needsTriageLabel));
+    f.at(epoch + 15 * DAY + 40 * 60e3);
+    await f.execute('issues', { action: 'labeled', issue: structuredClone(f.state.issues.get(1)), label: label(config.needsTriageLabel), sender: user('maintainer') }).catch(() => {});
+    f.state.comments.set(10, (f.state.comments.get(10) ?? []).filter(c => !c.body.startsWith('<!-- kubescape-policy:check -->')));
+    Object.assign(f.github.rest.pulls, { update });
+    Object.assign(f.github.rest.issues, { createComment: create });
+    for (const at of [epoch + 15 * DAY + 50 * 60e3, epoch + 16 * DAY]) { f.at(at); await f.execute('schedule').catch(() => {}); }
+    const messages = closingMessages(f);
+    return { pr: f.state.prs.get(10).state, explanations: messages.length, inactivityReason: messages.some(m => /no response for/.test(m)),
+      recoveryPromised: messages.some(m => /your assignment is restored automatically/.test(m)), pendingLabel: has(f.state.prs.get(10), config.cleanupLabel) };
+  }
   const scenarios = [
     {
       name: 'day 15: the close request fails',
@@ -206,6 +228,44 @@ async function closureProof(policyRun) {
       },
       expect: { pr: 'open', closeRequests: 0, assignees: ['alice'], closingMessages: 0, storedText: false, pendingLabel: false },
     })),
+    {
+      name: 'day 15: the author replies during the bot\'s last write before closing and removing its text fails; +40 min: closed for another reason, explanation fails, check comment deleted; retried',
+      run: async () => {
+        const f = await inactivePR();
+        const addLabels = f.github.rest.issues.addLabels, create = f.github.rest.issues.createComment, edit = f.github.rest.issues.updateComment;
+        let preparing = false, armed = true, removalFails = true;
+        // The reply arrives during the first comment written on #10 once the closure is being prepared, as above.
+        const respond = () => {
+          if (!preparing || !armed) return;
+          armed = false;
+          f.state.comments.get(10).push({ id: 902, user: user('alice'), body: 'Pushing the fix tonight', created_at: date(15) });
+        };
+        f.github.rest.issues.addLabels = async a => { const r = await addLabels(a); if (a.issue_number === 10 && a.labels.includes(config.cleanupLabel)) preparing = true; return r; };
+        f.github.rest.issues.createComment = async a => { if (a.issue_number === 10) respond(); return create(a); };
+        f.github.rest.issues.updateComment = async a => {
+          const current = (f.state.comments.get(10) ?? []).find(c => c.id === a.comment_id);
+          if (current) respond();
+          if (removalFails && current && storedText.test(current.body) && !storedText.test(a.body)) throw unavailable();
+          return edit(a);
+        };
+        await runAt(f, 15);
+        removalFails = false;
+        return closedLaterForAnotherReason(f);
+      },
+      expect: { pr: 'closed', explanations: 1, inactivityReason: false, recoveryPromised: false, pendingLabel: false },
+    },
+    {
+      name: 'day 15: the close request fails after the text is stored; +40 min: closed for another reason, explanation fails, check comment deleted; retried',
+      run: async () => {
+        const f = await inactivePR();
+        const update = f.github.rest.pulls.update;
+        f.github.rest.pulls.update = async () => { throw unavailable(); };
+        await runAt(f, 15);
+        f.github.rest.pulls.update = update;
+        return closedLaterForAnotherReason(f);
+      },
+      expect: { pr: 'closed', explanations: 1, inactivityReason: false, recoveryPromised: false, pendingLabel: false },
+    },
   ];
   let passed = 0;
   for (const scenario of scenarios) {

@@ -288,45 +288,72 @@ async function run({ github, context, core, start, now = Date.now() }) {
   const explanation = /^<!-- kubescape-policy:closure(?:-[\d-]+)? -->/;
   // Immediately before an inactivity closure, its exact explanation is stored in a hidden last line
   // of that cycle's reminder, the bot comment every inactivity closure requires, so it survives the
-  // failure of both comments written after the closure. Each attempt stores the time of its run, so
-  // the reminder is rewritten and its last edit dates the attempt.
+  // failure of both comments written after the closure. The line names the attempt (the time of its
+  // run), its cycle and the commit being closed; the reminder's last edit dates it.
   const reminderPrefix = '<!-- kubescape-policy:pr-reminder-';
   const closingLine = /\n<!-- policy-closing (\{.*\}) -->$/;
   const written = comment => time(comment.updated_at ?? comment.created_at);
-  async function storeClosingText(number, cycle, text) {
+  async function storeClosingText(number, cycle, sha, text) {
     const reminder = (await comments(number)).find(c => botComment(c, `${reminderPrefix}${cycle} -->`));
     if (!reminder) throw new Error(`the reminder of #${number} is missing`);
-    const data = JSON.stringify({ attempt: new Date(now).toISOString(), explanation: text });
+    const data = JSON.stringify({ attempt: new Date(now).toISOString(), cycle, sha, explanation: text });
     await api.issues.updateComment({ ...repo, comment_id: reminder.id, body: `${reminder.body.replace(closingLine, '')}\n<!-- policy-closing ${data} -->` });
   }
-  // Removes the text stored for an attempt that did not close, so it never explains a later closure.
-  async function clearClosingText(number, cycle) {
-    const reminder = (await comments(number)).find(c => botComment(c, `${reminderPrefix}${cycle} -->`));
-    if (reminder && closingLine.test(reminder.body)) {
-      await api.issues.updateComment({ ...repo, comment_id: reminder.id, body: reminder.body.replace(closingLine, '') });
+  // Removes every closing text stored on the PR's reminders, then reads them again: it throws unless
+  // none is left. Text stored by an attempt that did not close is removed this way before any later
+  // closure, so if its removal keeps failing, that closure is not made.
+  async function clearClosingText(number) {
+    const stored = async () => (await comments(number)).filter(c => botComment(c, reminderPrefix) && closingLine.test(c.body));
+    const found = await stored();
+    if (!found.length) return;
+    for (const reminder of found) {
+      try { await api.issues.updateComment({ ...repo, comment_id: reminder.id, body: reminder.body.replace(closingLine, '') }); } catch (error) {
+        if (error.status !== 404) throw error; // A deleted reminder holds no text.
+      }
     }
+    if ((await stored()).length) throw new Error(`the closing text stored on #${number} is still there after its removal`);
   }
-  // The most recently stored closing text among the reminders that `fit`, with its cycle.
-  function storedClosingText(discussion, fit) {
-    for (const comment of discussion.filter(c => botComment(c, reminderPrefix) && fit(c)).sort((a, b) => written(b) - written(a))) {
-      const cycle = comment.body.match(/^<!-- kubescape-policy:pr-reminder-([\d-]+) -->/)?.[1];
-      let data;
-      try { data = JSON.parse(comment.body.match(closingLine)?.[1]); } catch { continue; }
-      if (cycle && typeof data?.explanation === 'string') return { comment, cycle, text: data.explanation };
-    }
+  // The text stored for this very closure, or nothing when that cannot be established. Every stored
+  // text that `fits` the closure counts, and there must be exactly one. It must name the cycle of the
+  // reminder holding it and the commit that was closed, and come from a run that started within the
+  // hour before the closure. Its cycle must have had no response from the author before the closure:
+  // otherwise no inactivity closure was possible. closePR removes any other stored text before every
+  // closure; these checks hold even if a removal was lost.
+  async function storedClosingText(pr, closedAt, discussion, fits) {
+    const held = discussion.filter(c => botComment(c, reminderPrefix) && closingLine.test(c.body) && fits(c));
+    if (held.length !== 1) return;
+    const [comment] = held;
+    const cycle = comment.body.match(/^<!-- kubescape-policy:pr-reminder-(\d+)-(\d+) -->/);
+    let data;
+    try { data = JSON.parse(comment.body.match(closingLine)[1]); } catch { return; }
+    const attempt = time(data?.attempt);
+    if (!cycle || data.cycle !== `${cycle[1]}-${cycle[2]}` || typeof data.sha !== 'string' || data.sha !== pr.head.sha ||
+      typeof data.explanation !== 'string' || !data.explanation || !attempt || attempt > written(comment) || closedAt - attempt > DAY / 24) return;
+    const windowStart = Number(cycle[2]);
+    const answered = item => {
+      const at = time(item.created_at ?? item.submitted_at);
+      return sameUser(item.user?.login, pr.user.login) && at > windowStart && at <= closedAt;
+    };
+    if (discussion.some(answered) || (await list(api.pulls.listReviewComments, { pull_number: pr.number })).some(answered) ||
+      (await list(api.pulls.listReviews, { pull_number: pr.number })).some(answered)) return;
+    return { comment, cycle: data.cycle, text: data.explanation };
   }
   // Posts `text` under `key` unless it exists, and never edits it. The workflow's concurrency
   // group runs one policy run at a time, so no other run posts between this check and the write.
+  // Returns whether the comment exists now: false if `stillValid` said not to post it.
   async function sayOnce(number, key, text, stillValid) {
     const marker = `<!-- kubescape-policy:${key} -->`;
-    if ((await comments(number)).some(c => botComment(c, marker)) || !await stillValid()) return;
+    if ((await comments(number)).some(c => botComment(c, marker))) return true;
+    if (!await stillValid()) return false;
     await api.issues.createComment({ ...repo, issue_number: number, body: `${marker}\n${text}` });
+    return true;
   }
   // Explains the PR's current closure if the bot made it, no explanation of it exists and the
   // PR is still closed by it. An inactivity closure gets the exact explanation it was closed
-  // with, from its record or, if that was lost too, from its reminder. Any other closure links
-  // the check comment written for it before closing; without that comment the explanation says
-  // the reason could not be recovered.
+  // with, from its record or, if that was lost too, from the text stored for it on its reminder.
+  // Any other closure links the check comment written for it before closing; without that comment,
+  // or when the stored text cannot be shown to belong to this closure, the explanation says the
+  // reason could not be recovered.
   async function explainClosure(number) {
     const pr = await getPR(number);
     if (pr.state !== 'closed' || pr.merged) return; // Reopened or merged: nothing to explain.
@@ -344,12 +371,12 @@ async function run({ github, context, core, start, now = Date.now() }) {
     if (discussion.some(c => c.user.login === BOT && c.user.type === 'Bot' && explanation.test(c.body ?? '') && written(c) >= since)) return;
     const record = closureRecord(discussion, pr.user.login, closedEvent);
     // What the bot wrote for this closure immediately before making it: last written in this cycle,
-    // within the hour before the closure. Text left by an earlier attempt or cycle is ignored.
+    // within the hour before the closure. Text left by an earlier cycle, or earlier than that hour, is ignored.
     const beforeClosure = c => written(c) >= since && written(c) <= closedAt && closedAt - written(c) <= DAY / 24;
     const check = discussion.find(c => botComment(c, '<!-- kubescape-policy:check -->') && c.body.includes(closingReasons) && beforeClosure(c));
     // If both are there, the later one is the attempt that closed the PR. A run attempts validation
     // closures before inactivity closures, so in a tie the stored inactivity text is the later one.
-    const stored = storedClosingText(discussion, beforeClosure);
+    const stored = !record && await storedClosingText(pr, closedAt, discussion, beforeClosure);
     const inactivity = stored && (!check || written(stored.comment) >= written(check));
     let key = `closure-${time(pr.closed_at)}`;
     let text;
@@ -366,12 +393,24 @@ async function run({ github, context, core, start, now = Date.now() }) {
     }
     await sayOnce(number, key, text, stillClosed(number, pr.closed_at));
   }
+  // PRs this run saw closed after requesting their closure. Their stored text is never removed by
+  // this run, even if a later read of the PR is stale and still shows it open.
+  const closedByThisRun = new Set();
   // A closed PR keeps the cleanup label until the bot's closure is explained and its author's
-  // assignments are released. Each step is retried independently by later runs.
+  // assignments are released. A PR still open keeps it until any closing text stored by an attempt
+  // that did not close it is removed. Each step is retried independently by later runs.
   async function finishClosure(number) {
+    let settled = false;
+    await attempt(`Closing text removal for #${number}`, async () => {
+      const open = (await getPR(number)).state === 'open';
+      // Closed by this run but read as open: reopened since, or the read is stale. A later run decides.
+      if (open && closedByThisRun.has(number)) return;
+      if (open) await clearClosingText(number);
+      settled = true;
+    });
     const explained = await attempt(`Closure explanation for #${number}`, () => explainClosure(number));
     const released = await attempt(`Assignment cleanup for #${number}`, async () => releaseClosedPR(await getPR(number)));
-    if (explained && released) await attempt(`Cleanup label for #${number}`, () => removeLabel(number, config.cleanupLabel));
+    if (settled && explained && released) await attempt(`Cleanup label for #${number}`, () => removeLabel(number, config.cleanupLabel));
   }
   // `cycle`, `<request id>-<window start>`, marks an inactivity closure: it keys that cycle's
   // reminder, stale-closure record and explanation.
@@ -393,16 +432,26 @@ async function run({ github, context, core, start, now = Date.now() }) {
         try { if (assignedTo(await getIssue(number), pr.user.login)) record.issues.push(number); } catch (error) { if (error.status !== 404) throw error; }
       }
     }
+    // Whatever the reason for this closure, no closing text stored by an earlier attempt may remain
+    // to explain it: the attempt may have been called off, failed or been interrupted, and its removal
+    // may have failed. If it cannot be removed now, the PR is not closed and keeps the label, so the
+    // scheduled cleanup retries the removal.
+    await clearClosingText(pr.number).catch(error => {
+      throw new Error(`#${pr.number} was not closed: closing text stored by an earlier attempt could not be removed: ${error.message}`, { cause: error });
+    });
     if (!await canClose()) { await removeLabel(pr.number, config.cleanupLabel); return; }
     const text = `${reason}${guide}`;
     if (cycle) {
       // Hidden on the reminder, so a cancelled closure leaves no visible trace. If it cannot be
       // stored the PR is not closed, and a later run tries again.
-      await storeClosingText(pr.number, cycle, text);
+      await storeClosingText(pr.number, cycle, pr.head.sha, text);
       // The author may reply or push while the text is stored: check again immediately before
-      // closing. A PR that no longer qualifies stays open and keeps its assignments.
+      // closing. A PR that no longer qualifies stays open and keeps its assignments. If the text
+      // cannot be removed, the label stays until a later run removes it.
       if (!await canClose()) {
-        await clearClosingText(pr.number, cycle);
+        await clearClosingText(pr.number).catch(error => {
+          throw new Error(`the closure of #${pr.number} was called off, but its closing text could not be removed: ${error.message}`, { cause: error });
+        });
         await removeLabel(pr.number, config.cleanupLabel);
         return;
       }
@@ -411,18 +460,23 @@ async function run({ github, context, core, start, now = Date.now() }) {
     try { ({ data: closed } = await api.pulls.update({ ...repo, pull_number: pr.number, state: 'closed' })); } catch (error) {
       // The request may have closed the PR even though its response was lost.
       const current = await getPR(pr.number);
+      if (current.state === 'closed') closedByThisRun.add(pr.number);
       const event = current.state === 'closed' && botClosure(await events(pr.number));
       if (!event || !sameClosure(event, current.closed_at)) throw error;
       closed = current;
     }
     if (closed.state !== 'closed') throw new Error(`#${pr.number} is still open after the closure request`);
+    closedByThisRun.add(pr.number);
     // Explained only once GitHub confirms the closure, so a failed or cancelled closure leaves
     // no closing message on an open PR. An inactivity closure uses its cycle's key,
     // closure-<request id>-<window start>, matching its stale-closure record; any other closure
-    // is keyed by its closing time. If this fails, the cleanup label stays and a later run
-    // posts the explanation (explainClosure).
-    const explained = await attempt(`Closure explanation for #${pr.number}`, () => sayOnce(pr.number,
-      cycle ? `closure-${cycle}` : `closure-${time(closed.closed_at)}`, text, stillClosed(pr.number, closed.closed_at)));
+    // is keyed by its closing time. If this fails, or the PR no longer reads as closed by this
+    // closure, the cleanup label stays and a later run explains the closure, or finds it replaced,
+    // from fresh state (explainClosure).
+    let explained = false;
+    await attempt(`Closure explanation for #${pr.number}`, async () => {
+      explained = await sayOnce(pr.number, cycle ? `closure-${cycle}` : `closure-${time(closed.closed_at)}`, text, stillClosed(pr.number, closed.closed_at));
+    });
     // Written once, tied to this exact closure, with the explanation text. If this write fails,
     // assignment recovery is unavailable (reported, never unsafe); the explanation is still
     // recovered from the reminder.

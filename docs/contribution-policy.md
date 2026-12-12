@@ -135,7 +135,9 @@ start times are also preserved. Other contributors' assignments are preserved.
 
 A PR the bot closes keeps `status: policy-release-pending` until its assignments are
 released and the closure is explained. The next scheduled run, or the next event on
-that PR, retries whatever is missing.
+that PR, retries whatever is missing. A PR the bot tried to close but that stays open
+keeps the label until any closing text stored for that attempt is removed; the next
+scheduled run retries the removal.
 
 - **One explanation per closure.** It is never edited. The workflow's concurrency group
   runs one policy run at a time, so no other run can post an explanation in between.
@@ -150,12 +152,26 @@ that PR, retries whatever is missing.
   later runs try again. The closure is never matched to an earlier one, and never
   taken as a person's.
 - **Inactivity closures** get the exact explanation they were closed with.
-  Just before closing, the bot stores it in a hidden line of the PR's
-  reminder; if that write fails, the PR is not closed. The state is checked again
+  Just before closing, the bot stores it in a hidden line of that cycle's
+  reminder, with the time of the attempt's run, the cycle and the commit being
+  closed; if that write fails, the PR is not closed. The state is checked again
   after that write: if the author replied or pushed meanwhile, the PR stays open,
   keeps its assignments, and the hidden line is removed. The closure record stores
   the text too, so the explanation survives even if both comments written after the
   closure fail.
+- **Stored text never explains another closure.** An attempt can store its text and
+  not close: it is called off, its close request fails, or the run stops. Before any
+  closure, for any reason, the bot removes every hidden line on the PR's reminders
+  and reads them again to confirm. If that fails, the PR is not closed, the error is
+  reported, and the label stays until a later run removes the line.
+  - A retried explanation uses a hidden line only if it is the only one written in
+    the hour before the closure. It must name its reminder's cycle and the closed
+    commit, and come from a run that started in that hour. The author must not have
+    commented, replied inline or reviewed between the start of that cycle and the
+    closure.
+  - Otherwise the explanation says that the reason could not be recovered. It never
+    guesses inactivity, and so never promises assignment recovery for another
+    closure.
 - **Other closures** link the policy comment written for them: after the last
   reopening and within the hour before the closure. Without such a comment, the
   explanation says that the reason could not be recovered.
@@ -318,7 +334,7 @@ caller PRs. No network requests or real issue/PR mutations occur.
 | Invalid PR sharing a head with an exempt maintainer PR | Both open; no check | Both open; aggregate failure |
 
 Repeating the same event updates one check run rather than creating additional
-runs. The current shared suite passes 187 tests; the rollout generator passes four tests.
+runs. The current shared suite passes 195 tests; the rollout generator passes four tests.
 The proof script asserts the results and is also run in policy CI against HEAD.
 
 This is offline behavior evidence, not a Kubevuln pilot. GitHub token permissions,
@@ -371,15 +387,18 @@ node scripts/contribution-policy-proof.cjs HEAD --closure
 | Days 15-16: the explanation and the record both fail after the close; day 17: comments work | Explained once (posted before closing) | Label kept; explained once on day 17 with the exact text |
 | Day 15: the author replies during the bot's last write before closing | Closing message on the open PR | Stays open; no close request; assignment kept; no stored text |
 | Day 15: the author pushes during the bot's last write before closing | Closing message on the open PR | Stays open; no close request; assignment kept; no stored text |
+| Day 15: the author replies during the bot's last write before closing and removing its text fails; 40 minutes later the PR is closed for another reason, its explanation fails and its check comment is deleted | Two closing messages, one giving the inactivity reason | Explained once: the reason could not be recovered; no inactivity reason or recovery promise |
+| Day 15: the close request fails after the text is stored; 40 minutes later the same closure for another reason, with the same failures | Two closing messages, one giving the inactivity reason | Explained once: the reason could not be recovered; no inactivity reason or recovery promise |
 
-`main` reports `closure scenarios: 2/6 passed` (exit 1): it explains before closing,
-so it fails the first two and the last two rows. The fixed implementation reports `6/6`
+`main` reports `closure scenarios: 2/8 passed` (exit 1): it explains before closing,
+so it fails every row except the third and fourth. The fixed implementation reports `8/8`
 (exit 0). Rows three and four are failures that posting after the closure must survive;
-the first version of this change (ac13e41) failed them. In the last two rows the bot's
+the first version of this change (ac13e41) failed them. In rows five and six the bot's
 last write before closing is the hidden closing text on the reminder, and the state is
-checked again after it; 02b48f9 did not check again and closed the PR. CI runs the proof
-against HEAD and checks that the baseline fails only the rows where it explains before
-closing.
+checked again after it; 02b48f9 did not check again and closed the PR. In the last two
+rows an attempt that did not close leaves its hidden text behind; aeb411e used that text
+to explain the later closure as inactivity. CI runs the proof against HEAD and checks
+that the baseline fails only the rows where it explains before closing.
 
 ### API usage during scheduled checks
 
