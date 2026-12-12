@@ -18,15 +18,14 @@ const sha = git('rev-parse', '--verify', `${ref}^{commit}`);
 const installed = git('ls-tree', sha, `${action}/policy.cjs`) !== '';
 const directory = mkdtempSync(join(tmpdir(), 'contribution-policy-proof-'));
 
-// --fixes asserts the corrected assignment and closure behavior.
-// --assignment: unchanged rules must hold on every revision; proposed rules are the
-// assignment policy change and differ from the earlier revision.
-async function scenarioProof(policyRun) {
+// Policy checks are the approved assignment rules and must hold on every revision.
+// Fix scenarios assert the corrected assignment and closure behavior.
+async function fixesProof(policyRun) {
   const runAt = (f, day, event = 'schedule', payload = {}) => { f.at(epoch + day * DAY); return f.execute(event, payload); };
   const has = (item, name) => item.labels.some(l => l.name === name);
   const botTexts = (f, n, pattern) => (f.state.comments.get(n) ?? []).filter(c => c.user.type === 'Bot' && pattern.test(c.body));
-  async function assignment({ command, actor, role, untriaged, dropped, assignees = [] }) {
-    const f = fixture({ issues: [issue(1, { labels: untriaged ? [label(config.needsTriageLabel)] : [], assignees: assignees.map(login => user(login)) })], policyRun });
+  async function assignment({ command, actor, role, untriaged, dropped }) {
+    const f = fixture({ issues: [issue(1, { labels: untriaged ? [label(config.needsTriageLabel)] : [] })], policyRun });
     if (role) f.state.permissions.set(actor, role);
     if (dropped) f.github.rest.issues.addAssignees = async a => ({ data: structuredClone(f.state.issues.get(a.issue_number)) });
     await f.command(1, command, actor);
@@ -43,19 +42,10 @@ async function scenarioProof(policyRun) {
     return f;
   }
   const none = { assignees: [], assignedLabel: false, needsTriage: false };
-  const assigned = login => ({ assignees: [login], assignedLabel: true, needsTriage: false });
-  const assignmentScenarios = [
-    { group: 'unchanged', name: 'contributor /assign-me before triage', run: () => assignment({ command: '/assign-me', actor: 'alice', untriaged: true }), expect: { ...none, needsTriage: true }, bot: /triage/ },
-    // Still refused; the earlier revision refuses for maintainer permission instead of triage.
-    { group: 'unchanged', name: 'contributor /assign @bob before triage', run: () => assignment({ command: '/assign @bob', actor: 'alice', untriaged: true }), expect: { ...none, needsTriage: true }, bot: /triage|Only maintainers can assign/ },
-    { group: 'unchanged', name: 'contributor /unassign @bob', run: () => assignment({ command: '/unassign @bob', actor: 'alice', assignees: ['bob'] }), expect: { assignees: ['bob'], assignedLabel: false, needsTriage: false }, bot: /Only .*maintainers can .*unassign/ },
-    { group: 'proposed', name: 'contributor /assign-me after triage', run: () => assignment({ command: '/assign-me', actor: 'alice' }), expect: assigned('alice'), bot: /@alice, assigned/ },
-    { group: 'proposed', name: 'contributor /assign @bob after triage', run: () => assignment({ command: '/assign @bob', actor: 'alice' }), expect: assigned('bob'), bot: /@bob, assigned/ },
-    { group: 'proposed', name: 'triager /assign @bob before triage', run: () => assignment({ command: '/assign @bob', actor: 'tara', role: 'triage', untriaged: true }), expect: assigned('bob'), bot: /@bob, assigned/ },
-    { group: 'proposed', name: 'maintainer /assign-me before triage', run: () => assignment({ command: '/assign-me', actor: 'maintainer', untriaged: true }), expect: assigned('maintainer'), bot: /@maintainer, assigned/ },
-    { group: 'proposed', name: 'triager /unassign @bob', run: () => assignment({ command: '/unassign @bob', actor: 'tara', role: 'triage', assignees: ['bob'] }), expect: none, bot: /released/ },
-  ];
-  const fixScenarios = [
+  const scenarios = [
+    { group: 'policy', name: 'contributor /assign-me after triage', run: () => assignment({ command: '/assign-me', actor: 'alice' }), expect: none, bot: /Self-assignment is not allowed/ },
+    { group: 'policy', name: 'triager /assign @bob after triage', run: () => assignment({ command: '/assign @bob', actor: 'tara', role: 'triage' }), expect: none, bot: /Only maintainers can assign/ },
+    { group: 'policy', name: 'maintainer /assign @bob before triage', run: () => assignment({ command: '/assign @bob', actor: 'maintainer', untriaged: true }), expect: { ...none, needsTriage: true }, bot: /wait for a maintainer to triage/ },
     { group: 'fix', name: 'maintainer /assign @ghost; GitHub drops the assignee', run: () => assignment({ command: '/assign @ghost', actor: 'maintainer', dropped: true }), expect: none, bot: /GitHub did not assign ghost/ },
     {
       group: 'fix', name: 'closure response still shows the PR open',
@@ -84,26 +74,110 @@ async function scenarioProof(policyRun) {
       expect: { pr: 'closed', explanations: 2 },
     },
   ];
-  const scenarios = mode === '--assignment' ? assignmentScenarios : fixScenarios;
-  const groups = { unchanged: ['unchanged rules', 'FAIL: differs from the rules this change keeps'], proposed: ['proposed rules', 'FAIL: does not follow the proposed assignment rules'], fix: ['fix scenarios', 'FAIL: does not match the corrected behavior'] };
-  const totals = {};
+  const totals = { policy: [0, 0], fix: [0, 0] };
   for (const scenario of scenarios) {
     const { bot, ...result } = await scenario.run();
-    const total = totals[scenario.group] ??= [0, 0];
-    total[1]++;
+    totals[scenario.group][1]++;
     console.log(`[${scenario.group}] ${scenario.name}: ${JSON.stringify(result)}`);
     if (bot !== undefined) console.log(`bot: ${bot}`);
     try {
       assert.deepEqual(result, scenario.expect);
       if (scenario.bot) assert.match(bot, scenario.bot);
-      total[0]++;
+      totals[scenario.group][0]++;
       console.log('PASS');
     } catch (error) {
       if (!(error instanceof assert.AssertionError)) throw error;
-      console.log(groups[scenario.group][1]);
+      console.log(scenario.group === 'policy' ? 'FAIL: differs from the approved assignment rules' : 'FAIL: does not match the corrected behavior');
     }
   }
-  for (const [group, [passed, count]] of Object.entries(totals)) console.log(`${groups[group][0]}: ${passed}/${count} passed`);
+  console.log(`policy checks: ${totals.policy[0]}/${totals.policy[1]} passed`);
+  console.log(`fix scenarios: ${totals.fix[0]}/${totals.fix[1]} passed`);
+  if (totals.policy[0] !== totals.policy[1] || totals.fix[0] !== totals.fix[1]) process.exitCode = 1;
+}
+
+// --assignment: the approved rules (no self-assignment on any path; another maintainer
+// assigns, only after triage; a reversed assignment is never triage) must hold on every
+// revision. The fix scenario is the limit reply to a maintainer who assigns someone else.
+async function assignmentProof(policyRun) {
+  const NEEDS = config.needsTriageLabel;
+  const has = (item, name) => item.labels.some(l => l.name === name);
+  let nextEvent = 500;
+  async function assignment({ older, labelled, assignees = [], author = 'reporter', held = 0, steps }) {
+    const issues = [
+      issue(1, { labels: labelled ? [label(NEEDS)] : [], assignees: assignees.map(login => user(login)), user: user(author), ...(older ? { created_at: date(-30), updated_at: date(-30) } : {}) }),
+      ...[2, 3, 4].slice(0, held).map(n => issue(n, { assignees: [user('alice')] })),
+    ];
+    const f = fixture({ issues, policyRun });
+    // An older issue never had the label; a labelled one never had it removed.
+    if (older || labelled) f.state.events.set(1, f.state.events.get(1).filter(e => e.event !== 'unlabeled'));
+    f.state.permissions.set('tara', 'triage');
+    let botAssigned = 0;
+    const add = f.github.rest.issues.addAssignees, remove = f.github.rest.issues.removeAssignees;
+    f.github.rest.issues.addAssignees = async a => { botAssigned++; return add(a); };
+    // GitHub records the bot's reversal on the timeline after the rejected assignment.
+    f.github.rest.issues.removeAssignees = async a => {
+      const result = await remove(a);
+      for (const login of a.assignees) f.state.events.get(1).push({ id: nextEvent++, event: 'unassigned', actor: user('github-actions[bot]', 'Bot'), assignee: user(login), created_at: date(12) });
+      return result;
+    };
+    for (const [kind, actor, value] of steps) {
+      if (kind === 'command') { await f.command(1, value, actor); continue; }
+      // An assignment made in GitHub's UI, then its issues.assigned event.
+      f.state.events.get(1).push({ id: nextEvent++, event: 'assigned', actor: user(actor), assignee: user(value), created_at: date(12) });
+      f.state.issues.get(1).assignees.push(user(value));
+      await f.execute('issues', { action: 'assigned', issue: structuredClone(f.state.issues.get(1)), assignee: user(value), sender: user(actor) });
+    }
+    const current = f.state.issues.get(1);
+    const bot = (f.state.comments.get(1) ?? []).filter(c => c.user.type === 'Bot').at(-1)?.body.split('\n').slice(1).join(' ') ?? '';
+    return { assignees: current.assignees.map(a => a.login), assignedLabel: has(current, config.assignedLabel), needsTriage: has(current, NEEDS), botAssigned, bot };
+  }
+  const none = { assignees: [], assignedLabel: false, needsTriage: false, botAssigned: 0 };
+  const waiting = { ...none, needsTriage: true };
+  const ui = (actor, target) => ['ui', actor, target];
+  const command = (actor, body) => ['command', actor, body];
+  const self = /Self-assignment is not allowed/i;
+  const onlyMaintainers = /Only maintainers can assign/i;
+  const scenarios = [
+    { group: 'approved', name: 'older untriaged issue: mallory assigns bob in the UI, then bob /assign-me', run: () => assignment({ older: true, steps: [ui('mallory', 'bob'), command('bob', '/assign-me')] }), expect: none, bot: self },
+    { group: 'approved', name: 'older untriaged issue: mallory assigns bob in the UI, then mallory /assign @bob', run: () => assignment({ older: true, steps: [ui('mallory', 'bob'), command('mallory', '/assign @bob')] }), expect: none, bot: onlyMaintainers },
+    { group: 'approved', name: 'older issue labelled for triage: triager assigns bob in the UI, then maintainer /assign @bob', run: () => assignment({ older: true, labelled: true, steps: [ui('tara', 'bob'), command('maintainer', '/assign @bob')] }), expect: waiting, bot: /wait for a maintainer to triage/ },
+    { group: 'approved', name: 'contributor /assign-me after triage', run: () => assignment({ steps: [command('alice', '/assign-me')] }), expect: none, bot: self },
+    { group: 'approved', name: 'issue author /assign-me after triage', run: () => assignment({ author: 'alice', steps: [command('alice', '/assign-me')] }), expect: none, bot: self },
+    { group: 'approved', name: 'maintainer /assign-me after triage', run: () => assignment({ steps: [command('maintainer', '/assign-me')] }), expect: none, bot: self },
+    { group: 'approved', name: 'maintainer /assign @maintainer after triage', run: () => assignment({ steps: [command('maintainer', '/assign @maintainer')] }), expect: none, bot: self },
+    { group: 'approved', name: 'contributor /assign @bob after triage', run: () => assignment({ steps: [command('alice', '/assign @bob')] }), expect: none, bot: onlyMaintainers },
+    { group: 'approved', name: 'triager /assign @bob after triage', run: () => assignment({ steps: [command('tara', '/assign @bob')] }), expect: none, bot: onlyMaintainers },
+    { group: 'approved', name: 'triager /assign @bob before triage', run: () => assignment({ labelled: true, steps: [command('tara', '/assign @bob')] }), expect: waiting, bot: onlyMaintainers },
+    { group: 'approved', name: 'maintainer /assign @bob before triage', run: () => assignment({ labelled: true, steps: [command('maintainer', '/assign @bob')] }), expect: waiting, bot: /wait for a maintainer to triage/ },
+    { group: 'approved', name: 'triager assigns bob in the UI after triage', run: () => assignment({ steps: [ui('tara', 'bob')] }), expect: none, bot: onlyMaintainers },
+    { group: 'approved', name: 'triager assigns bob in the UI before triage', run: () => assignment({ labelled: true, steps: [ui('tara', 'bob')] }), expect: waiting, bot: onlyMaintainers },
+    { group: 'approved', name: 'maintainer assigns bob in the UI before triage', run: () => assignment({ labelled: true, steps: [ui('maintainer', 'bob')] }), expect: waiting, bot: /wait for a maintainer to triage/ },
+    { group: 'approved', name: 'maintainer assigns themselves in the UI after triage', run: () => assignment({ steps: [ui('maintainer', 'maintainer')] }), expect: none, bot: self },
+    { group: 'approved', name: 'triager /unassign @bob', run: () => assignment({ assignees: ['bob'], steps: [command('tara', '/unassign @bob')] }), expect: { ...none, assignees: ['bob'] }, bot: onlyMaintainers },
+    { group: 'approved', name: 'maintainer /assign @bob after triage', run: () => assignment({ steps: [command('maintainer', '/assign @bob')] }), expect: { ...none, assignees: ['bob'], assignedLabel: true, botAssigned: 1 }, bot: /^@bob, assigned\./ },
+    { group: 'approved', name: 'maintainer /assign @alice, the issue author, after triage', run: () => assignment({ author: 'alice', steps: [command('maintainer', '/assign @alice')] }), expect: { ...none, assignees: ['alice'], assignedLabel: true, botAssigned: 1 }, bot: /^@alice, assigned\./ },
+    { group: 'approved', name: 'maintainer assigns bob in the UI after triage', run: () => assignment({ steps: [ui('maintainer', 'bob')] }), expect: { ...none, assignees: ['bob'], assignedLabel: true }, bot: /^$/ },
+    { group: 'approved', name: 'bob /unassign-me', run: () => assignment({ assignees: ['bob'], steps: [command('bob', '/unassign-me')] }), expect: none, bot: /^@bob, your assignment has been released\./ },
+    { group: 'fix', name: 'maintainer /assign @alice, who holds 3 assignments', run: () => assignment({ held: 3, steps: [command('maintainer', '/assign @alice')] }), expect: none, bot: /^@maintainer, this would give alice more than 3 active issue assignments\./ },
+  ];
+  const groups = { approved: 'approved rules', fix: 'assignment fixes' };
+  const totals = { approved: [0, 0], fix: [0, 0] };
+  for (const scenario of scenarios) {
+    const { bot, ...result } = await scenario.run();
+    totals[scenario.group][1]++;
+    console.log(`[${scenario.group}] ${scenario.name}: ${JSON.stringify(result)}`);
+    console.log(`bot: ${bot}`);
+    try {
+      assert.deepEqual(result, scenario.expect);
+      assert.match(bot, scenario.bot);
+      totals[scenario.group][0]++;
+      console.log('PASS');
+    } catch (error) {
+      if (!(error instanceof assert.AssertionError)) throw error;
+      console.log(scenario.group === 'approved' ? 'FAIL: differs from the approved assignment rules' : 'FAIL: does not match the corrected reply');
+    }
+  }
+  for (const [group, [passed, count]] of Object.entries(totals)) console.log(`${groups[group]}: ${passed}/${count} passed`);
   if (Object.values(totals).some(([passed, count]) => passed !== count)) process.exitCode = 1;
 }
 
@@ -307,7 +381,7 @@ async function main() {
   console.log(`revision=${sha} policy=${installed ? 'present' : 'absent'} mode=offline-mocked-api`);
   if (mode === '--fixes' || mode === '--assignment') {
     if (!installed) throw new Error(`The ${mode} proof requires a revision containing the policy action`);
-    return scenarioProof(policyRun);
+    return mode === '--fixes' ? fixesProof(policyRun) : assignmentProof(policyRun);
   }
   if (mode === '--closure') {
     if (!installed) throw new Error('The --closure proof requires a revision containing the policy action');
