@@ -97,20 +97,33 @@ async function fixesProof(policyRun) {
 
 // --assignment: the approved rules (no self-assignment on any path; another maintainer
 // assigns, only after triage; a reversed assignment is never triage) must hold on every
-// revision. The fix scenario is the limit reply to a maintainer who assigns someone else.
+// revision. The fix scenarios are the limit reply to a maintainer who assigns someone else,
+// and UI assignments while the bot cannot write the triage label.
 async function assignmentProof(policyRun) {
   const NEEDS = config.needsTriageLabel;
   const has = (item, name) => item.labels.some(l => l.name === name);
   let nextEvent = 500;
-  async function assignment({ older, labelled, assignees = [], author = 'reporter', held = 0, steps }) {
+  async function assignment({ older, labelled, queued, labelOutage, assignees = [], author = 'reporter', held = 0, steps }) {
     const issues = [
       issue(1, { labels: labelled ? [label(NEEDS)] : [], assignees: assignees.map(login => user(login)), user: user(author), ...(older ? { created_at: date(-30), updated_at: date(-30) } : {}) }),
       ...[2, 3, 4].slice(0, held).map(n => issue(n, { assignees: [user('alice')] })),
     ];
     const f = fixture({ issues, policyRun });
-    // An older issue never had the label; a labelled one never had it removed.
-    if (older || labelled) f.state.events.set(1, f.state.events.get(1).filter(e => e.event !== 'unlabeled'));
+    // An older issue never had the label; a labelled one never had it removed; for a queued
+    // one GitHub has not delivered the opened event, so the label was never added.
+    if (older || labelled || queued) f.state.events.set(1, f.state.events.get(1).filter(e => e.event !== 'unlabeled'));
     f.state.permissions.set('tara', 'triage');
+    f.state.permissions.set('owner', 'write');
+    if (labelOutage) {
+      for (const name of ['addLabels', 'removeLabel']) {
+        const call = f.github.rest.issues[name];
+        f.github.rest.issues[name] = async a => {
+          if (a.name === NEEDS || a.labels?.includes(NEEDS)) throw Object.assign(new Error('Service Unavailable'), { status: 503 });
+          return call(a);
+        };
+      }
+    }
+    let runFailed = false;
     let botAssigned = 0;
     const add = f.github.rest.issues.addAssignees, remove = f.github.rest.issues.removeAssignees;
     f.github.rest.issues.addAssignees = async a => { botAssigned++; return add(a); };
@@ -125,13 +138,14 @@ async function assignmentProof(policyRun) {
       // An assignment made in GitHub's UI, then its issues.assigned event.
       f.state.events.get(1).push({ id: nextEvent++, event: 'assigned', actor: user(actor), assignee: user(value), created_at: date(12) });
       f.state.issues.get(1).assignees.push(user(value));
-      await f.execute('issues', { action: 'assigned', issue: structuredClone(f.state.issues.get(1)), assignee: user(value), sender: user(actor) });
+      await f.execute('issues', { action: 'assigned', issue: structuredClone(f.state.issues.get(1)), assignee: user(value), sender: user(actor) })
+        .catch(() => { runFailed = true; });
     }
     const current = f.state.issues.get(1);
     const bot = (f.state.comments.get(1) ?? []).filter(c => c.user.type === 'Bot').at(-1)?.body.split('\n').slice(1).join(' ') ?? '';
-    return { assignees: current.assignees.map(a => a.login), assignedLabel: has(current, config.assignedLabel), needsTriage: has(current, NEEDS), botAssigned, bot };
+    return { assignees: current.assignees.map(a => a.login), assignedLabel: has(current, config.assignedLabel), needsTriage: has(current, NEEDS), botAssigned, runFailed, bot };
   }
-  const none = { assignees: [], assignedLabel: false, needsTriage: false, botAssigned: 0 };
+  const none = { assignees: [], assignedLabel: false, needsTriage: false, botAssigned: 0, runFailed: false };
   const waiting = { ...none, needsTriage: true };
   const ui = (actor, target) => ['ui', actor, target];
   const command = (actor, body) => ['command', actor, body];
@@ -159,6 +173,8 @@ async function assignmentProof(policyRun) {
     { group: 'approved', name: 'maintainer assigns bob in the UI after triage', run: () => assignment({ steps: [ui('maintainer', 'bob')] }), expect: { ...none, assignees: ['bob'], assignedLabel: true }, bot: /^$/ },
     { group: 'approved', name: 'bob /unassign-me', run: () => assignment({ assignees: ['bob'], steps: [command('bob', '/unassign-me')] }), expect: none, bot: /^@bob, your assignment has been released\./ },
     { group: 'fix', name: 'maintainer /assign @alice, who holds 3 assignments', run: () => assignment({ held: 3, steps: [command('maintainer', '/assign @alice')] }), expect: none, bot: /^@maintainer, this would give alice more than 3 active issue assignments\./ },
+    { group: 'fix', name: "maintainer's issue whose triage label cannot be removed: triager assigns bob in the UI", run: () => assignment({ author: 'owner', labelled: true, labelOutage: true, steps: [ui('tara', 'bob')] }), expect: { ...waiting, runFailed: true }, bot: /^@bob, only maintainers can assign contributors\./ },
+    { group: 'fix', name: 'new issue whose triage label cannot be added: maintainer assigns bob in the UI', run: () => assignment({ queued: true, labelOutage: true, steps: [ui('maintainer', 'bob')] }), expect: { ...none, runFailed: true }, bot: /^@bob, the triage state of this issue could not be confirmed/ },
   ];
   const groups = { approved: 'approved rules', fix: 'assignment fixes' };
   const totals = { approved: [0, 0], fix: [0, 0] };
@@ -174,7 +190,7 @@ async function assignmentProof(policyRun) {
       console.log('PASS');
     } catch (error) {
       if (!(error instanceof assert.AssertionError)) throw error;
-      console.log(scenario.group === 'approved' ? 'FAIL: differs from the approved assignment rules' : 'FAIL: does not match the corrected reply');
+      console.log(scenario.group === 'approved' ? 'FAIL: differs from the approved assignment rules' : 'FAIL: does not match the corrected behavior');
     }
   }
   for (const [group, [passed, count]] of Object.entries(totals)) console.log(`${groups[group]}: ${passed}/${count} passed`);
@@ -379,9 +395,13 @@ async function main() {
     policyRun = require(join(directory, 'policy.cjs')).run;
   }
   console.log(`revision=${sha} policy=${installed ? 'present' : 'absent'} mode=offline-mocked-api`);
-  if (mode === '--fixes' || mode === '--assignment') {
-    if (!installed) throw new Error(`The ${mode} proof requires a revision containing the policy action`);
-    return mode === '--fixes' ? fixesProof(policyRun) : assignmentProof(policyRun);
+  if (mode === '--fixes') {
+    if (!installed) throw new Error('The --fixes proof requires a revision containing the policy action');
+    return fixesProof(policyRun);
+  }
+  if (mode === '--assignment') {
+    if (!installed) throw new Error('The --assignment proof requires a revision containing the policy action');
+    return assignmentProof(policyRun);
   }
   if (mode === '--closure') {
     if (!installed) throw new Error('The --closure proof requires a revision containing the policy action');

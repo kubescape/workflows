@@ -3493,3 +3493,88 @@ test('a limit refusal names the assignee when a maintainer assigns them, and spe
   assert.equal(replies(m).at(-1), '@maintainer, this issue already has an assignee. Please coordinate with them first.');
   for (const fixtureWith of [f, g, h, k, m]) assert.deepEqual(writesOf(fixtureWith, 'addAssignees'), []);
 });
+
+test('a failed or ineffective removal of the triage label never counts as triage', async () => {
+  // A maintainer opened the issue, so the bot removes the template's label before assigning.
+  const opened = () => {
+    const f = rulesFixture([issue(1, { user: user('owner'), labels: [label(NEEDS)] })], { events: [] });
+    f.state.permissions.set('owner', 'write');
+    return f;
+  };
+  const f = opened();
+  f.outage.add('removeLabel');
+  await assert.rejects(f.command(1, '/assign @bob', 'maintainer'), /removeLabel: Service Unavailable/);
+  assert.deepEqual(f.writes, [], 'nothing is assigned and nothing is claimed');
+  assert.deepEqual(names(f), []);
+  assert.equal(hasNamed(1, f, NEEDS), true);
+  f.outage.delete('removeLabel');
+  const comment = f.state.comments.get(1).find(c => c.body === '/assign @bob');
+  await f.execute('issue_comment', { issue: issue(1), comment });
+  await f.execute('issue_comment', { issue: issue(1), comment });
+  assert.deepEqual(f.writes, [`removeLabel:${NEEDS}`, 'addAssignees:bob', `addLabels:${config.assignedLabel}`, 'createComment:'], 'the retry triages and assigns once');
+  // GitHub answers 404 but the label is still there: the live issue decides, and it is untriaged.
+  const g = opened();
+  g.github.rest.issues.removeLabel = async () => { throw Object.assign(new Error('Label does not exist'), { status: 404 }); };
+  await g.command(1, '/assign @bob', 'maintainer');
+  assert.deepEqual(names(g), []);
+  assert.deepEqual(g.writes, ['createComment:']);
+  assert.equal(replies(g).at(-1), '@maintainer, please wait for a maintainer to triage this issue.');
+});
+
+test('when the triage label cannot be recorded, a UI assignment is still checked and never accepted', async () => {
+  const cases = [
+    // The bot must remove the template's label from a maintainer's issue, and that fails.
+    { name: 'removal', failing: 'removeLabel', issue: () => issue(1, { user: user('owner'), labels: [label(NEEDS)] }), recorded: `removeLabel:${NEEDS}`, triaged: true },
+    // The bot must add the label to a new issue whose opened event is still queued, and that fails.
+    { name: 'addition', failing: 'addLabels', issue: () => issue(1), recorded: `addLabels:${NEEDS}`, triaged: false },
+  ];
+  const reasons = {
+    'tara>bob': '@bob, only maintainers can assign contributors.',
+    'tara>tara': '@tara, self-assignment is not allowed. Please ask another maintainer to assign you.',
+    'maintainer>bob': '@bob, the triage state of this issue could not be confirmed, so this assignment was reverted. A maintainer can assign you again once it is.',
+  };
+  for (const c of cases) {
+    for (const [pair, reason] of Object.entries(reasons)) {
+      const [actor, target] = pair.split('>');
+      const name = `${c.name} fails, ${actor} assigns ${target}`;
+      const f = rulesFixture([c.issue()], { events: [] });
+      f.state.permissions.set('owner', 'write');
+      f.outage.add(c.failing);
+      await assert.rejects(uiAssign(f, actor, target), /Triage state of #1: .*Service Unavailable/, name);
+      assert.deepEqual(names(f), [], `${name}: reversed`);
+      assert.deepEqual(f.writes, [`removeAssignees:${target}`, 'createComment:'], name);
+      assert.equal(replies(f).at(-1), reason, name);
+      // Once the label can be written, a rerun records triage and changes nothing else.
+      f.outage.delete(c.failing);
+      f.writes.length = 0;
+      await f.execute('issues', f.lastAssigned);
+      assert.deepEqual(f.writes, [c.recorded], `${name}: rerun`);
+      assert.equal(hasNamed(1, f, NEEDS), !c.triaged, name);
+      await f.command(1, '/assign @bob', 'maintainer');
+      assert.deepEqual(names(f), c.triaged ? ['bob'] : [], `${name}: a later maintainer assignment follows the recorded triage`);
+    }
+  }
+});
+
+test('repeated triage and assignment events leave one consistent state', async () => {
+  const f = rulesFixture([issue(1)], { events: [] });
+  const opened = () => f.execute('issues', { action: 'opened', issue: structuredClone(f.state.issues.get(1)) });
+  await opened();
+  await opened();
+  assert.deepEqual(f.writes, [`addLabels:${NEEDS}`], 'labelled once');
+  triageNow(f);
+  const unlabeled = { action: 'unlabeled', issue: structuredClone(f.state.issues.get(1)), label: label(NEEDS), sender: user('maintainer') };
+  await f.execute('issues', unlabeled);
+  await f.execute('issues', unlabeled);
+  await opened();
+  assert.equal(hasNamed(1, f, NEEDS), false, 'redelivered events do not undo triage');
+  const payload = await f.command(1, '/assign @bob', 'maintainer');
+  await f.execute('issue_comment', payload);
+  // GitHub's assigned event for the bot's own assignment, delivered twice.
+  const assignedByBot = { action: 'assigned', issue: structuredClone(f.state.issues.get(1)), assignee: user('bob'), sender: user(BOT, 'Bot') };
+  await f.execute('issues', assignedByBot);
+  await f.execute('issues', assignedByBot);
+  assert.deepEqual(names(f), ['bob']);
+  assert.deepEqual(f.writes, [`addLabels:${NEEDS}`, 'addAssignees:bob', `addLabels:${config.assignedLabel}`, 'createComment:']);
+  assert.equal(replies(f).length, 1);
+});

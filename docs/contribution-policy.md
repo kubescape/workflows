@@ -38,6 +38,10 @@ These rules follow the organization's approved
    GitHub's UI or API. Self-assignment, an assignment by someone without write,
    maintain or admin permission, and an assignment that waits for triage or exceeds
    a limit are reversed with an explanation. A valid assignment gets no reply.
+   If the bot cannot record `status: needs-triage` at that moment (adding it to a
+   new issue or removing it from a maintainer's), it still reverses the assignment,
+   including a maintainer's, because an unconfirmed triage state never counts as
+   triage. The run then fails so the label can be repaired.
    A queued event does not undo a later valid assignment by another maintainer.
    GitHub administrators retain control of repository settings; this workflow
    enforces the process while enabled, rather than removing their platform
@@ -351,7 +355,7 @@ caller PRs. No network requests or real issue/PR mutations occur.
 | Invalid PR sharing a head with an exempt maintainer PR | Both open; no check | Both open; aggregate failure |
 
 Repeating the same event updates one check run rather than creating additional
-runs. The current shared suite passes 204 tests; the rollout generator passes four tests.
+runs. The current shared suite passes 207 tests; the rollout generator passes four tests.
 The proof script asserts the results and is also run in policy CI against HEAD.
 
 This is offline behavior evidence, not a Kubevuln pilot. GitHub token permissions,
@@ -411,13 +415,20 @@ Twenty scenarios check the approved rules, and each must hold on every revision:
   after triage, by command or in the UI, and a contributor can release their own
   assignment.
 
-One scenario checks the fix in this change. When a maintainer assigns someone who
-already holds three assignments, the reply names the assignee ("this would give
-alice more than 3 active issue assignments"); `main` told the maintainer "You
-already have 3 active issue assignments".
+Three scenarios check the fixes in this change:
 
-`main` reports `approved rules: 20/20 passed` and `assignment fixes: 0/1 passed`
-(exit 1). This change reports `20/20` and `1/1` (exit 0). CI runs the proof
+- When a maintainer assigns someone who already holds three assignments, the
+  reply names the assignee ("this would give alice more than 3 active issue
+  assignments"). `main` told the maintainer "You already have 3 active issue
+  assignments".
+- A triager assigns someone in GitHub's UI on a maintainer's issue whose
+  `status: needs-triage` cannot be removed, or a maintainer does so on a new
+  issue whose label cannot be added. The assignment is reversed with a reason and
+  the run reports the failure. `main` left the assignment in place, without a
+  reply, until the failed run was repeated.
+
+`main` reports `approved rules: 20/20 passed` and `assignment fixes: 0/3 passed`
+(exit 1). This change reports `20/20` and `3/3` (exit 0). CI runs the proof
 against HEAD and checks both baseline results. These are offline fixtures, not
 live GitHub assignments.
 

@@ -861,7 +861,14 @@ async function run({ github, context, core, start, now = Date.now() }) {
   if (eventName === 'issues' && payload.action === 'assigned') {
     const number = payload.issue.number;
     const target = payload.assignee?.login;
-    const current = await ensureTriage(number);
+    // If the triage label cannot be recorded, the assignment is still checked, and an
+    // unconfirmed triage state never counts as triaged. The failure is reported at the end.
+    let current, triageUnconfirmed = false;
+    try { current = await ensureTriage(number); } catch (error) {
+      errors.push(new Error(`Triage state of #${number}: ${error.message}`, { cause: error }));
+      triageUnconfirmed = true;
+      current = await getIssue(number);
+    }
     if (target && assignedTo(current, target)) {
       let synced = false;
       const timeline = await events(number);
@@ -873,6 +880,7 @@ async function run({ github, context, core, start, now = Date.now() }) {
         let problem = '';
         if (sameUser(actor, target)) problem = 'Self-assignment is not allowed. Please ask another maintainer to assign you.';
         else if (actor !== BOT && !await maintainer(actor)) problem = 'Only maintainers can assign contributors.';
+        else if (actor !== BOT && triageUnconfirmed) problem = 'The triage state of this issue could not be confirmed, so this assignment was reverted. A maintainer can assign you again once it is.';
         else if (actor !== BOT) {
           const assignments = await list(api.issues.listForRepo, { state: 'open', assignee: target });
           problem = assignmentProblem({ ...current, assignees: [] }, target, assignments.filter(i => i.number !== number));
