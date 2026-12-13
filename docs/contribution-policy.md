@@ -131,8 +131,50 @@ inside the normal policy check, so duplicate PR detection still applies afterwar
 Closing an unmerged PR releases its author's linked fixing-issue assignments,
 unless another open linked PR by that author still uses the issue or the issue
 was reassigned after closure. Pre-rollout assignments and assignments with unknown
-start times are also preserved. Interrupted cleanup is retried using the
-`status: policy-release-pending` label. Other contributors' assignments are preserved.
+start times are also preserved. Other contributors' assignments are preserved.
+
+A PR the bot closes keeps `status: policy-release-pending` until its assignments are
+released and the closure is explained. The next scheduled run, or the next event on
+that PR, retries whatever is missing. A PR the bot tried to close but that stays open
+keeps the label until any closing text stored for that attempt is removed; the next
+scheduled run retries the removal.
+
+- **One explanation per closure.** It is never edited. The workflow's concurrency group
+  runs one policy run at a time, so no other run can post an explanation in between.
+- **Posted only while the bot's closure stands.** The PR has not been reopened,
+  merged or closed again since.
+  - GitHub cannot make a comment conditional on the PR's state. A reopening in the
+    moment between the bot's last check and its comment still receives the
+    explanation.
+- **Only once the timeline shows the closure.** GitHub can report a PR as closed
+  before its timeline lists that closure, and only the timeline says who closed it.
+  Until the latest closed event matches the PR's closing time, the label stays and
+  later runs try again. The closure is never matched to an earlier one, and never
+  taken as a person's.
+- **Inactivity closures** get the exact explanation they were closed with.
+  Just before closing, the bot stores it in a hidden line of that cycle's
+  reminder, with the time of the attempt's run, the cycle and the commit being
+  closed; if that write fails, the PR is not closed. The state is checked again
+  after that write: if the author replied or pushed meanwhile, the PR stays open,
+  keeps its assignments, and the hidden line is removed. The closure record stores
+  the text too, so the explanation survives even if both comments written after the
+  closure fail.
+- **Stored text never explains another closure.** An attempt can store its text and
+  not close: it is called off, its close request fails, or the run stops. Before any
+  closure, for any reason, the bot removes every hidden line on the PR's reminders
+  and reads them again to confirm. If that fails, the PR is not closed, the error is
+  reported, and the label stays until a later run removes the line.
+  - A retried explanation uses a hidden line only if it is the only one written in
+    the hour before the closure. It must name its reminder's cycle and the closed
+    commit, and come from a run that started in that hour. The author must not have
+    commented, replied inline or reviewed between the start of that cycle and the
+    closure.
+  - Otherwise the explanation says that the reason could not be recovered. It never
+    guesses inactivity, and so never promises assignment recovery for another
+    closure.
+- **Other closures** link the policy comment written for them: after the last
+  reopening and within the hour before the closure. Without such a comment, the
+  explanation says that the reason could not be recovered.
 
 PRs by bots and maintainers are exempt from the contribution checks and automatic
 closure. Exemption uses GitHub account type and current repository permission,
@@ -160,7 +202,8 @@ dismissal of the request, and `📌 Pinned`, clear or prevent the stale state. B
 other users' comments, labels, titles and other metadata updates never reset the window
 or count as a response, and `updated_at` is not used. Reopening a PR starts a new window; only responses written after the reopening count.
 The state is rechecked immediately before closing. If the reviewed commit or the request
-time cannot be established, the PR is not closed.
+time cannot be established, the PR is not closed. The closing explanation is posted only
+after GitHub confirms the closure, so a failed or cancelled closure leaves no closing message.
 
 These checks run daily, so labels may take until the next scheduled run to update.
 Only reviewers with repository write, maintain or admin permission can trigger this
@@ -291,7 +334,7 @@ caller PRs. No network requests or real issue/PR mutations occur.
 | Invalid PR sharing a head with an exempt maintainer PR | Both open; no check | Both open; aggregate failure |
 
 Repeating the same event updates one check run rather than creating additional
-runs. The current shared suite passes 162 tests; the rollout generator passes four tests.
+runs. The current shared suite passes 195 tests; the rollout generator passes four tests.
 The proof script asserts the results and is also run in policy CI against HEAD.
 
 This is offline behavior evidence, not a Kubevuln pilot. GitHub token permissions,
@@ -325,6 +368,37 @@ implementation reports `3/3` for both (exit 0). CI runs the proof against HEAD
 and checks that the baseline fails only the fix scenarios.
 
 These are offline fixtures, not live GitHub assignments or closures.
+
+### Closure explanations
+
+The `--closure` proof feeds the same inactive PR, scheduled runs and API failures to
+each revision. Alice's PR is reminded on day 8 and closed for inactivity on day 15.
+
+```sh
+node scripts/contribution-policy-proof.cjs 1d4c93ad482cc9b6498286c74b2fae3574430fbc --closure
+node scripts/contribution-policy-proof.cjs HEAD --closure
+```
+
+| Scenario | `main` (1d4c93a) | Fixed implementation |
+| --- | --- | --- |
+| Day 15: the close request fails | Closing message on the open PR | No closing message; assignment kept |
+| Day 15: the author replies while the closure is prepared | Closing message on the open PR | No closing message |
+| Day 15: the explanation fails; day 16: the timeline lists no closed event; day 17: it does | Explained once (posted before closing) | Label kept on day 16; explained once on day 17 |
+| Days 15-16: the explanation and the record both fail after the close; day 17: comments work | Explained once (posted before closing) | Label kept; explained once on day 17 with the exact text |
+| Day 15: the author replies during the bot's last write before closing | Closing message on the open PR | Stays open; no close request; assignment kept; no stored text |
+| Day 15: the author pushes during the bot's last write before closing | Closing message on the open PR | Stays open; no close request; assignment kept; no stored text |
+| Day 15: the author replies during the bot's last write before closing and removing its text fails; 40 minutes later the PR is closed for another reason, its explanation fails and its check comment is deleted | Two closing messages, one giving the inactivity reason | Explained once: the reason could not be recovered; no inactivity reason or recovery promise |
+| Day 15: the close request fails after the text is stored; 40 minutes later the same closure for another reason, with the same failures | Two closing messages, one giving the inactivity reason | Explained once: the reason could not be recovered; no inactivity reason or recovery promise |
+
+`main` reports `closure scenarios: 2/8 passed` (exit 1): it explains before closing,
+so it fails every row except the third and fourth. The fixed implementation reports `8/8`
+(exit 0). Rows three and four are failures that posting after the closure must survive;
+the first version of this change (ac13e41) failed them. In rows five and six the bot's
+last write before closing is the hidden closing text on the reminder, and the state is
+checked again after it; 02b48f9 did not check again and closed the PR. In the last two
+rows an attempt that did not close leaves its hidden text behind; aeb411e used that text
+to explain the later closure as inactivity. CI runs the proof against HEAD and checks
+that the baseline fails only the rows where it explains before closing.
 
 ### API usage during scheduled checks
 

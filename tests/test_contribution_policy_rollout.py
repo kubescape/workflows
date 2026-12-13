@@ -52,6 +52,9 @@ class RolloutTests(unittest.TestCase):
         self.assertNotIn("pull_request.head", workflow)
         self.assertIn("github.repository_owner == 'kubescape'", workflow)
         self.assertIn("queue: max", workflow)
+        # Runs must not overlap: closure explanations and other bot comments are written once per run.
+        self.assertIn("group: contribution-policy", workflow)
+        self.assertIn("cancel-in-progress: false", workflow)
         self.assertIn("vars.CONTRIBUTION_POLICY_START != ''", workflow)
         self.assertEqual(workflow.count("- uses:"), 1)
 
