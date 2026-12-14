@@ -7,29 +7,50 @@ apply after activation, including to draft PRs.
 
 ## Picking up work
 
+These rules follow the organization's approved
+[triage and assignment policy](https://github.com/kubescape/project-governance/blob/main/CONTRIBUTING.md#triage-and-assignment).
+
 1. New issues receive `status: needs-triage`, except issues opened by a maintainer
    with write, maintain or admin permission. For other issues, a maintainer
-   removes the label when it is ready for work.
+   removes the label when it is ready for work. Issues opened before
+   `CONTRIBUTION_POLICY_START` never received the label, and the bot does not add
+   it; on those, the assigning maintainer decides that the issue is ready. If a
+   maintainer adds the label to an older issue, it waits for triage like a new one.
 2. Read the issue and its prerequisites, then ask a maintainer to assign you.
-   **Self-assignment is not allowed**, including `/assign-me` and a maintainer
-   assigning themselves. Wait for another maintainer to assign you before
-   starting. Creating an issue does not grant assignment rights; a maintainer
-   may assign its author after triage. `/unassign-me` remains available to release
-   your own assignment.
+   **Self-assignment is not allowed**, including `/assign-me`, `/assign @yourself`,
+   assigning yourself in GitHub's UI and a maintainer assigning themselves. Wait
+   for another maintainer to assign you before starting. Creating an issue does not
+   grant assignment rights; a maintainer may assign its author after triage.
+   `/unassign-me` remains available to release your own assignment.
 3. A contributor can hold at most **three open issue assignments per repository**, including
    manually assigned issues. There is no open-PR limit. At most two of those
    assignments can carry any one of `good first issue` or `good second issue`.
-4. Maintainers with write, maintain or admin permission can use `/assign @user`
-   and `/unassign @user`. Assignment requires completed triage and available
-   capacity. Issues already assigned to someone else require coordination. The bot
-   confirms the assignment on the issue itself: when GitHub does not assign the
-   user (for example an unknown or ineligible username) it says so and adds no
-   `📍 Assigned` label.
-5. The issue-assigned event also checks assignments made through GitHub's UI or
-   API. Self-assignment is reversed with an explanation. A queued event does not
-   undo a later valid assignment by another maintainer. GitHub administrators
-   retain control of repository settings; this workflow enforces the process
-   while enabled, rather than removing their platform permissions.
+4. Only maintainers with write, maintain or admin permission can use `/assign @user`
+   and `/unassign @user`. The triage role does not grant this: GitHub's legacy
+   permission field reports it as read, and the policy leaves assignment to
+   maintainers. Assignment requires completed triage and available capacity, and
+   an assignment attempt does not complete triage. Issues already assigned
+   to someone else require coordination. When an assignment would exceed a limit,
+   the reply to the maintainer names the assignee. The bot confirms the assignment
+   on the issue itself: when GitHub does not assign the user (for example an
+   unknown or ineligible username) it says so and adds no `📍 Assigned` label.
+5. The issue-assigned event applies the same rules to assignments made through
+   GitHub's UI or API. Self-assignment, an assignment by someone without write,
+   maintain or admin permission, and an assignment that waits for triage or exceeds
+   a limit are reversed with an explanation. A valid assignment gets no reply.
+   If the bot cannot record `status: needs-triage` at that moment (adding it to a
+   new issue or removing it from a maintainer's), it still reverses the assignment,
+   including a maintainer's, because an unconfirmed triage state never counts as
+   triage. The run then fails so the label can be repaired.
+   A queued event does not undo a later valid assignment by another maintainer.
+   GitHub administrators retain control of repository settings; this workflow
+   enforces the process while enabled, rather than removing their platform
+   permissions.
+6. GitHub keeps a reversed assignment on the issue timeline: the `assigned` event
+   stays, followed by the bot's `unassigned` event. Assignment events, accepted or
+   reversed, never count as triage. Triage is only the removal of
+   `status: needs-triage`, so a reversed assignment neither makes an issue triaged
+   nor lets anyone assign it later.
 
 The `📍 Assigned` label always mirrors the live assignee list: it is removed when
 the last assignee is removed (by `/unassign-me`, `/unassign @user`, the GitHub UI,
@@ -334,7 +355,7 @@ caller PRs. No network requests or real issue/PR mutations occur.
 | Invalid PR sharing a head with an exempt maintainer PR | Both open; no check | Both open; aggregate failure |
 
 Repeating the same event updates one check run rather than creating additional
-runs. The current shared suite passes 195 tests; the rollout generator passes four tests.
+runs. The current shared suite passes 207 tests; the rollout generator passes four tests.
 The proof script asserts the results and is also run in policy CI against HEAD.
 
 This is offline behavior evidence, not a Kubevuln pilot. GitHub token permissions,
@@ -368,6 +389,48 @@ implementation reports `3/3` for both (exit 0). CI runs the proof against HEAD
 and checks that the baseline fails only the fix scenarios.
 
 These are offline fixtures, not live GitHub assignments or closures.
+
+### Approved assignment rules
+
+The `--assignment` proof runs the same commands and GitHub UI assignments against
+`main` before this change (`285310c`) and the selected revision:
+
+```sh
+node scripts/contribution-policy-proof.cjs 285310cc3226d8235e36dcd9a8e943bf58fc4e96 --assignment
+node scripts/contribution-policy-proof.cjs HEAD --assignment
+```
+
+Twenty scenarios check the approved rules, and each must hold on every revision:
+
+- self-assignment by `/assign-me`, `/assign @yourself` or GitHub's UI, by a
+  contributor, the issue's author or a maintainer, is refused;
+- `/assign @user` and `/unassign @user` by a contributor or a triager are refused;
+- assignment before triage, by a triager or a maintainer, by command or in the UI,
+  is refused or reversed, and `status: needs-triage` stays;
+- on an older issue, an assignment in the UI by someone without maintainer
+  permission is reversed, and a later `/assign-me` or `/assign @bob` is still
+  refused; when the issue carries `status: needs-triage`, a maintainer's later
+  assignment still waits for triage;
+- a maintainer can assign another contributor, including the issue's author,
+  after triage, by command or in the UI, and a contributor can release their own
+  assignment.
+
+Three scenarios check the fixes in this change:
+
+- When a maintainer assigns someone who already holds three assignments, the
+  reply names the assignee ("this would give alice more than 3 active issue
+  assignments"). `main` told the maintainer "You already have 3 active issue
+  assignments".
+- A triager assigns someone in GitHub's UI on a maintainer's issue whose
+  `status: needs-triage` cannot be removed, or a maintainer does so on a new
+  issue whose label cannot be added. The assignment is reversed with a reason and
+  the run reports the failure. `main` left the assignment in place, without a
+  reply, until the failed run was repeated.
+
+`main` reports `approved rules: 20/20 passed` and `assignment fixes: 0/3 passed`
+(exit 1). This change reports `20/20` and `3/3` (exit 0). CI runs the proof
+against HEAD and checks both baseline results. These are offline fixtures, not
+live GitHub assignments.
 
 ### Closure explanations
 

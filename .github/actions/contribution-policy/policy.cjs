@@ -27,19 +27,28 @@ function issueLinks(body, repository) {
   return [...links.values()];
 }
 
-function assignmentProblem(issue, user, assignments, policy = config) {
+// Triage is decided by the `status: needs-triage` label (see ensureTriage): an assignment
+// event, accepted or reversed, is never evidence of triage. A limit problem is phrased to the
+// assignee, or with `toAssignee: false` to the maintainer who tried to assign them.
+function assignmentProblem(issue, user, assignments, policy = config, { toAssignee = true } = {}) {
   if (issue.state !== 'open') return 'This issue is closed.';
   if (hasLabel(issue, policy.needsTriageLabel)) return 'Please wait for a maintainer to triage this issue.';
   if (issue.assignees.length) return 'This issue already has an assignee. Please coordinate with them first.';
   const active = assignments.filter(i => !i.pull_request && i.state === 'open' && assignedTo(i, user));
-  if (active.length >= policy.maxAssignments) return `You already have ${policy.maxAssignments} active issue assignments. Finish or release one first.`;
+  if (active.length >= policy.maxAssignments) {
+    return toAssignee ? `You already have ${policy.maxAssignments} active issue assignments. Finish or release one first.`
+      : `This would give ${user} more than ${policy.maxAssignments} active issue assignments. They need to finish or release one first.`;
+  }
   for (const label of policy.beginnerLabels) {
     if (hasLabel(issue, label) && active.filter(i => hasLabel(i, label)).length >= policy.maxBeginnerAssignmentsPerLabel) {
-      return `Please finish or release an existing "${label}" assignment first (limit: ${policy.maxBeginnerAssignmentsPerLabel}).`;
+      return toAssignee ? `Please finish or release an existing "${label}" assignment first (limit: ${policy.maxBeginnerAssignmentsPerLabel}).`
+        : `This would give ${user} more than ${policy.maxBeginnerAssignmentsPerLabel} "${label}" assignments. They need to finish or release one first.`;
     }
   }
   return '';
 }
+// A reply that addresses a user continues in lower case: "@alice, please wait…".
+const addressed = (login, text) => `@${login}, ${text.charAt(0).toLowerCase()}${text.slice(1)}`;
 
 function changesRequested(reviews) {
   const latest = new Map();
@@ -213,9 +222,10 @@ async function run({ github, context, core, start, now = Date.now() }) {
       await say(number, key, `@${user}, you are already assigned.`);
       return;
     }
-    const problem = assignmentProblem(issue, user, await list(api.issues.listForRepo, { state: 'open', assignee: user }));
+    // Self-assignment was refused above, so the reply goes to the maintainer, not the assignee.
+    const problem = assignmentProblem(issue, user, await list(api.issues.listForRepo, { state: 'open', assignee: user }), config, { toAssignee: false });
     if (problem) {
-      await say(number, key, `@${actor}, ${problem}`);
+      await say(number, key, addressed(actor, problem));
       return;
     }
     if (!await assign(number, user)) {
@@ -851,7 +861,14 @@ async function run({ github, context, core, start, now = Date.now() }) {
   if (eventName === 'issues' && payload.action === 'assigned') {
     const number = payload.issue.number;
     const target = payload.assignee?.login;
-    const current = await ensureTriage(number);
+    // If the triage label cannot be recorded, the assignment is still checked, and an
+    // unconfirmed triage state never counts as triaged. The failure is reported at the end.
+    let current, triageUnconfirmed = false;
+    try { current = await ensureTriage(number); } catch (error) {
+      errors.push(new Error(`Triage state of #${number}: ${error.message}`, { cause: error }));
+      triageUnconfirmed = true;
+      current = await getIssue(number);
+    }
     if (target && assignedTo(current, target)) {
       let synced = false;
       const timeline = await events(number);
@@ -863,13 +880,14 @@ async function run({ github, context, core, start, now = Date.now() }) {
         let problem = '';
         if (sameUser(actor, target)) problem = 'Self-assignment is not allowed. Please ask another maintainer to assign you.';
         else if (actor !== BOT && !await maintainer(actor)) problem = 'Only maintainers can assign contributors.';
+        else if (actor !== BOT && triageUnconfirmed) problem = 'The triage state of this issue could not be confirmed, so this assignment was reverted. A maintainer can assign you again once it is.';
         else if (actor !== BOT) {
           const assignments = await list(api.issues.listForRepo, { state: 'open', assignee: target });
           problem = assignmentProblem({ ...current, assignees: [] }, target, assignments.filter(i => i.number !== number));
         }
         if (problem && await unassign(number, target, async () => (await latestAssignment(number, target))?.id === latest.id)) {
           synced = true; // unassign() already synchronized the label.
-          await say(number, `assignment-${latest.id}`, `@${target}, ${problem}`);
+          await say(number, `assignment-${latest.id}`, addressed(target, problem));
         }
       }
       if (!synced) await attempt(`Assigned label sync for #${number}`, () => syncAssignedLabel(number));

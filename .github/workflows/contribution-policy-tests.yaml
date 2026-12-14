@@ -35,6 +35,7 @@ jobs:
           node scripts/contribution-policy-proof.cjs HEAD
           node scripts/contribution-policy-proof.cjs HEAD --fixes
           node scripts/contribution-policy-proof.cjs HEAD --closure
+          node scripts/contribution-policy-proof.cjs HEAD --assignment
       - name: Closure proof fails on the main baseline only where it explains before closing
         run: |
           baseline="$RUNNER_TEMP/closure-baseline.txt"
@@ -62,3 +63,14 @@ jobs:
           cat "$baseline"
           grep -q 'policy checks: 3/3 passed' "$baseline"
           grep -q 'fix scenarios: 0/3 passed' "$baseline"
+      - name: Assignment proof keeps the approved rules on the main baseline and fails only the fix
+        run: |
+          baseline="$RUNNER_TEMP/assignment-baseline.txt"
+          if node scripts/contribution-policy-proof.cjs 285310cc3226d8235e36dcd9a8e943bf58fc4e96 --assignment > "$baseline"; then
+            cat "$baseline"
+            echo 'The baseline unexpectedly passes the assignment proof' >&2
+            exit 1
+          fi
+          cat "$baseline"
+          grep -q 'approved rules: 20/20 passed' "$baseline"
+          grep -q 'assignment fixes: 0/3 passed' "$baseline"
