@@ -393,10 +393,10 @@ These are offline fixtures, not live GitHub assignments or closures.
 ### Approved assignment rules
 
 The `--assignment` proof runs the same commands and GitHub UI assignments against
-`main` before this change and the selected revision:
+`main` before this change (`285310c`) and the selected revision:
 
 ```sh
-node scripts/contribution-policy-proof.cjs 1d4c93ad482cc9b6498286c74b2fae3574430fbc --assignment
+node scripts/contribution-policy-proof.cjs 285310cc3226d8235e36dcd9a8e943bf58fc4e96 --assignment
 node scripts/contribution-policy-proof.cjs HEAD --assignment
 ```
 

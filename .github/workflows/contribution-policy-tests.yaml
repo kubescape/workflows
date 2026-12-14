@@ -66,7 +66,7 @@ jobs:
       - name: Assignment proof keeps the approved rules on the main baseline and fails only the fix
         run: |
           baseline="$RUNNER_TEMP/assignment-baseline.txt"
-          if node scripts/contribution-policy-proof.cjs 1d4c93ad482cc9b6498286c74b2fae3574430fbc --assignment > "$baseline"; then
+          if node scripts/contribution-policy-proof.cjs 285310cc3226d8235e36dcd9a8e943bf58fc4e96 --assignment > "$baseline"; then
             cat "$baseline"
             echo 'The baseline unexpectedly passes the assignment proof' >&2
             exit 1
