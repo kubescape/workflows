@@ -36,6 +36,10 @@ on:
         required: false
         type: number
         default: 0
+      REQUIRE_GO_LINT:
+        description: Fail Basic-Test if golangci-lint fails
+        type: boolean
+        default: false
       FAILEDTHRESHOLD:
         required: false
         type: number
@@ -301,7 +305,7 @@ jobs:
         SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
 
     - name: Test go linting
-      continue-on-error: true  # TODO: Should be removed
+      continue-on-error: true  # Report the result after tests have run.
       uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
       id: linting
       with:
@@ -326,3 +330,7 @@ jobs:
           - Unit test: ${{ steps.unit-test.outcome }}
           - Go linting: ${{ steps.linting.outcome }}
         reactions: 'eyes'
+
+    - name: Enforce Go lint result
+      if: ${{ inputs.REQUIRE_GO_LINT && steps.linting.outcome == 'failure' }}
+      run: exit 1
