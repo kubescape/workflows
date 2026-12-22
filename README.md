@@ -88,6 +88,9 @@ preserved, as is the exclusion of `/e2e` packages.
 Set `REQUIRE_GO_LINT: true` when calling `go-basic-tests.yaml` to fail
 `Basic-Test` if golangci-lint reports an error. Coverage and PR reporting
 run before the job applies the lint result. The default is `false`.
+For pull requests, lint compares the checked-out merge commit with its base
+parent, so reruns keep the original diff even after new pushes. If the merge
+parents do not match the event, lint runs without a diff filter.
 
 Both `go-basic-tests.yaml` and `incluster-comp-pr-created.yaml` accept two
 optional numeric inputs:
