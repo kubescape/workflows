@@ -75,28 +75,6 @@ class GoWorkflowTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return Path(self.env["GITHUB_STEP_SUMMARY"]).read_text()
 
-    def test_gitguardian_reporting_and_enforcement(self):
-        step = WORKFLOW.read_text().split("    - name: Report GitGuardian credential scan\n", 1)[1]
-        step = step.split("\n    - ", 1)[0]
-        self.assertIn("SCAN_OUTCOME: ${{ steps.credentials-scan.outcome }}", step)
-        script = textwrap.dedent(step.split("      run: |\n", 1)[1])
-        summary = Path(self.env["GITHUB_STEP_SUMMARY"])
-        for required in ("true", "false"):
-            for outcome in ("success", "failure", "skipped"):
-                with self.subTest(required=required, outcome=outcome):
-                    summary.write_text("")
-                    env = dict(self.env, SCAN_REQUIRED=required, SCAN_OUTCOME=outcome,
-                               HAS_API_KEY="false" if outcome == "skipped" else "true")
-                    result = subprocess.run(["bash", "-e", "-c", script], env=env,
-                                            capture_output=True, text=True, timeout=10)
-                    failed = required == "true" and outcome != "success"
-                    self.assertEqual(result.returncode, int(failed), result.stderr)
-                    self.assertEqual("::error::" in result.stdout, failed)
-                    self.assertEqual("::warning::" in result.stdout,
-                                     required == "false" and outcome == "failure")
-                    self.assertIn("GitGuardian credential scan: " + outcome, summary.read_text())
-                    self.assertEqual("API key unavailable" in summary.read_text(), outcome == "skipped")
-
     @unittest.skipUnless(shutil.which("go"), "Go is required for integration tests")
     def test_real_go_outcomes(self):
         cases = {

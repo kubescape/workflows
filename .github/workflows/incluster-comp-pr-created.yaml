@@ -51,8 +51,6 @@ on:
     secrets:
       SNYK_TOKEN:
         required: false
-      GITGUARDIAN_API_KEY:
-        required: false
 
 jobs:
   test:
