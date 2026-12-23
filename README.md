@@ -125,6 +125,20 @@ with large migration or integration suites can set `30`. It must be a positive
 integer. This limits test execution, not compilation or the whole workflow,
 and does not change race detection or assertions inside tests.
 
+## GitGuardian credential scan
+
+`go-basic-tests.yaml` scans the commits in a push or pull request when the
+caller passes the `GITGUARDIAN_API_KEY` secret. The job summary shows whether
+the scan succeeded, failed or was skipped because the key was unavailable.
+By default a failed scan produces a warning.
+
+Set `REQUIRE_GITGUARDIAN_SCAN: true` to fail `Basic-Test` on a failed or
+skipped scan after coverage and PR reporting. For workflows that also run on
+fork or Dependabot pull requests, require the scan only on events where the
+secret is expected. If GitGuardian rejects the key, a maintainer should
+verify or replace the Actions secret and confirm a successful scan on a new
+trusted run. Keep the key out of logs and PR comments.
+
 ## Contribution policy
 
 The shared action at `.github/actions/contribution-policy` applies the same

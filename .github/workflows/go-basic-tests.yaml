@@ -40,6 +40,10 @@ on:
         description: Fail Basic-Test if golangci-lint fails
         type: boolean
         default: false
+      REQUIRE_GITGUARDIAN_SCAN:
+        description: Fail Basic-Test if the GitGuardian scan fails or is skipped
+        type: boolean
+        default: false
       FAILEDTHRESHOLD:
         required: false
         type: number
@@ -260,7 +264,6 @@ jobs:
   Basic-Test:
     env:
       TEST_COVERAGE: true
-      GITGUARDIAN_API_KEY: ${{ secrets.GITGUARDIAN_API_KEY }}
       SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
       GITHUB_TOKEN: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
       CGO_ENABLED: ${{ inputs.CGO_ENABLED }}
@@ -268,6 +271,9 @@ jobs:
     needs: [Check-secret, Environment-Test]
     steps:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        # ggshield needs the base and all commits in the PR or push.
+        fetch-depth: ${{ needs.Check-secret.outputs.run-gitgardian == 'true' && '0' || '1' }}
 
     # Build the scanner with the runner's Go before switching to the caller's toolchain.
     - name: Install go-licenses
@@ -285,13 +291,12 @@ jobs:
       run: '"$RUNNER_TEMP/license-tools/go-licenses" check ./...'
 
     - name: Scanning - Credentials (GitGuardian)
-      if: needs.check-secret.outputs.run-gitgardian == 'true'
-      continue-on-error: true
+      if: needs.Check-secret.outputs.run-gitgardian == 'true'
+      continue-on-error: true  # Apply the result after coverage and PR reporting.
       id: credentials-scan
       uses: GitGuardian/ggshield/actions/secret@76a36a82c2cce0a941bcd34b11654aeab7e471a1 # main
       env:
-        GITHUB_PUSH_BEFORE_SHA: ${{ github.event.before }}
-        GITHUB_PUSH_BASE_SHA: ${{ github.event.base }}
+        GITHUB_PUSH_BASE_SHA: ${{ github.event.before }}
         GITHUB_PULL_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         GITHUB_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         GITGUARDIAN_API_KEY: ${{ secrets.GITGUARDIAN_API_KEY }}
@@ -330,6 +335,26 @@ jobs:
           - Unit test: ${{ steps.unit-test.outcome }}
           - Go linting: ${{ steps.linting.outcome }}
         reactions: 'eyes'
+
+    - name: Report GitGuardian credential scan
+      if: ${{ !cancelled() }}
+      shell: bash
+      env:
+        SCAN_OUTCOME: ${{ steps.credentials-scan.outcome }}
+        SCAN_REQUIRED: ${{ inputs.REQUIRE_GITGUARDIAN_SCAN }}
+        HAS_API_KEY: ${{ needs.Check-secret.outputs.run-gitgardian }}
+      run: |
+        result="GitGuardian credential scan: $SCAN_OUTCOME"
+        if [[ "$HAS_API_KEY" == false ]]; then
+          result+=" (API key unavailable)"
+        fi
+        echo "## $result" >> "$GITHUB_STEP_SUMMARY"
+        if [[ "$SCAN_REQUIRED" == true && "$SCAN_OUTCOME" != success ]]; then
+          echo "::error::$result"
+          exit 1
+        elif [[ "$SCAN_OUTCOME" == failure ]]; then
+          echo "::warning::$result"
+        fi
 
     - name: Enforce Go lint result
       if: ${{ inputs.REQUIRE_GO_LINT && steps.linting.outcome == 'failure' }}
