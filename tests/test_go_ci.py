@@ -17,22 +17,24 @@ import unittest
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/go-basic-tests.yaml"
 
 
-def run_block(anchor):
-    """Extract an anchored step's literal run block, enforcing its indentation."""
-    lines = WORKFLOW.read_text().splitlines()
-    start = lines.index("      - &" + anchor)
+def run_block(anchor, workflow=WORKFLOW):
+    """Extract a named or anchored step's literal run block, enforcing its indentation."""
+    lines = workflow.read_text().splitlines()
+    step = "- name: " + anchor if " " in anchor else "- &" + anchor
+    start = next(i for i, line in enumerate(lines) if line.strip() == step)
+    indent = lines[start].index("-")
     for index in range(start + 1, len(lines)):
-        if lines[index] == "        run: |":
+        if lines[index] == " " * (indent + 2) + "run: |":
             break
-        if lines[index].startswith("      - "):
+        if lines[index].startswith(" " * indent + "- "):
             raise AssertionError(f"Missing run block for {anchor}")
     else:
         raise AssertionError(f"Missing run block for {anchor}")
     script = []
     for line in lines[index + 1:]:
-        if line and not line.startswith("          "):
+        if line and not line.startswith(" " * (indent + 4)):
             break
-        script.append(line[10:] if line else "")
+        script.append(line[indent + 4:] if line else "")
     if not script:
         raise AssertionError(f"Empty run block for {anchor}")
     return "\n".join(script) + "\n"
@@ -104,6 +106,65 @@ class GoWorkflowTests(unittest.TestCase):
                 self.assertIn("Go tests: " + ("success" if success else "failure"), summary)
                 if not success:
                     self.assertIn(marker, summary)
+
+    def test_release_fixture_validates_a_local_tag(self):
+        script = run_block("Validate release tag locally", WORKFLOW.with_name("package-release.yaml"))
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=self.root, text=True).strip()
+
+        git("init", "-q")
+        git("-c", "user.name=fixture", "-c", "user.email=fixture@example.org",
+            "commit", "--allow-empty", "-qm", "fixture")
+
+        def validate(tag):
+            return subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=self.root,
+                                  env=dict(self.env, RELEASE=tag), capture_output=True, text=True)
+
+        result = validate("v1.0.123")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(git("rev-parse", "refs/tags/v1.0.123"), git("rev-parse", "HEAD"))
+        self.assertNotEqual(validate("bad..tag").returncode, 0)
+        self.assertEqual(git("tag"), "v1.0.123")
+
+    def test_lint_rerun_uses_checked_out_merge(self):
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+                cwd=self.module, text=True).strip()
+
+        git("init", "-q", "-b", "main")
+        git("add", "go.mod")
+        git("commit", "-qm", "base")
+        base = git("rev-parse", "HEAD")
+        git("switch", "-qc", "pr")
+        source = self.module / "old.go"
+        source.write_text("package ci\nvar unused int\n")
+        git("add", "old.go")
+        git("commit", "-qm", "old head")
+        head = git("rev-parse", "HEAD")
+        git("switch", "-q", "main")
+        git("merge", "--no-ff", "-qm", "original merge", "pr")
+        merge = git("rev-parse", "HEAD")
+        git("switch", "-q", "pr")
+        git("rm", "-q", "old.go")
+        git("commit", "-qm", "remove finding")
+        git("switch", "-q", "--detach", merge)
+
+        self.env.update(BASE_SHA=base, HEAD_SHA=head)
+        result = self.shell("Bind lint to the checked-out PR merge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = Path(self.env["GITHUB_OUTPUT"])
+        self.assertEqual(output.read_text().strip(), f"args=--new-from-rev={base}")
+        self.assertIn("old.go", git("diff", "--name-only", base, "HEAD"))
+        self.assertNotIn("old.go", git("diff", "--name-only", base, "pr"))
+
+        # A checkout that does not match the event must get a full lint run.
+        output.write_text("")
+        self.env["HEAD_SHA"] = git("rev-parse", "pr")
+        result = self.shell("Bind lint to the checked-out PR merge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output.read_text(), "")
 
     @unittest.skipUnless(shutil.which("go"), "Go is required for integration tests")
     def test_go_list_failure_retains_diagnostics(self):

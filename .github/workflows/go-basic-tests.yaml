@@ -262,6 +262,9 @@ jobs:
     needs: [Check-secret, Environment-Test]
     steps:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        # Include both parents of the PR merge commit, even on reruns.
+        fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
 
     # Build the scanner with the runner's Go before switching to the caller's toolchain.
     - name: Install go-licenses
@@ -286,14 +289,30 @@ jobs:
       env:
         SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
 
+    - name: Bind lint to the checked-out PR merge
+      id: lint-diff
+      if: github.event_name == 'pull_request'
+      shell: bash
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      run: |
+        # If the checkout differs from the event, lint everything.
+        if [[ -n $BASE_SHA && -n $HEAD_SHA &&
+              $(git rev-parse -q --verify HEAD^1) == "$BASE_SHA" &&
+              $(git rev-parse -q --verify HEAD^2) == "$HEAD_SHA" ]]; then
+          echo "args=--new-from-rev=$BASE_SHA" >> "$GITHUB_OUTPUT"
+        fi
+
     - name: Test go linting
       continue-on-error: true  # Report the result after tests have run.
       uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
       id: linting
       with:
         version: latest
-        args: --timeout 10m
-        only-new-issues: true
+        args: --timeout 10m ${{ steps.lint-diff.outputs.args }}
+        # The action uses immutable before/after SHAs for pushes, but a live PR diff.
+        only-new-issues: ${{ github.event_name == 'push' }}
 
     - *go_tests
     - *go_test_summary

@@ -40,6 +40,8 @@ jobs:
     with:
       RELEASE: "v1.0.${{ github.run_number }}"
       GO_VERSION: 1.19
+      # Fork PRs have a read-only token. Exercise the release fixture locally.
+      PUBLISH: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
       IS_DRAFT: false
       BUILD_PATH: "./testdata/."
       UNIT_TESTS_PATH: "./testdata/."
