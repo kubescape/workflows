@@ -5,7 +5,7 @@
   "staleLabel": "status: stale",
   "cleanupLabel": "status: policy-release-pending",
   "maxAssignments": 3,
-  "kubevulnPilot": {
+  "assignmentPilot": {
     "maxAssignments": 5,
     "maxOpenPRs": 5
   },

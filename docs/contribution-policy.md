@@ -10,10 +10,11 @@ apply after activation, including to draft PRs.
 The default rules follow the organization's approved
 [triage and assignment policy](https://github.com/kubescape/project-governance/blob/main/CONTRIBUTING.md#triage-and-assignment).
 
-### Kubevuln pilot
+### Assignment pilot
 
-Only `kubescape/kubevuln` can opt in with `kubevuln-pilot: 'true'` on the pinned
-action. The default is off. Keep the existing rollout timestamp. The pilot
+Only `kubescape/kubevuln` and `kubescape/kubescape` can opt in with
+`assignment-pilot: 'true'` on the pinned action. The default is off.
+Count assignments and PRs separately in each repository. The pilot
 implements [the proposed assignment rules](https://github.com/kubescape/project-governance/pull/51).
 
 - After triage anyone can use `/assign-me` or `/assign @user` on a free issue.
@@ -257,13 +258,13 @@ findings with code changes and reproducible evidence, and retain unresolved
 findings until their prerequisites are met. Do not disable reviewers or add
 repository/path exclusions to avoid review.
 
-1. First merge the organization-wide policy proposal in
-   `kubescape/project-governance#41`. Next review the shared workflow in
-   `kubescape/workflows#110` and merge it after maintainer approval. Then
-   validate the implementation in `kubescape/kubevuln#1270` before wider adoption.
-   This changes the existing allowance for small issue-free PRs. The assignment
-   cap defaults to three **per repository**. See the [kubevuln pilot](#kubevuln-pilot) for its overrides.
-   Start with `kubescape/kubevuln` and keep every other repository disabled until the pilot is reviewed.
+1. Review and merge `kubescape/project-governance#51`, then `kubescape/workflows#123`.
+   The default limit is three active issue assignments per repository.
+   See the [assignment pilot](#assignment-pilot) for the new limits.
+   Validate the new rules in `kubescape/kubevuln` first. Once maintainers accept
+   the results, enable them in `kubescape/kubescape` using the same verified pin.
+   Keep the existing rollout timestamp in kubevuln and set a separate UTC start
+   in kubescape. Leave the opt-in unset in all other callers.
 2. Inventory every organization repository, including the `private` flag and
    current write permissions. Generate caller workflows with
    `scripts/contribution-policy-rollout.py --inventory INVENTORY.jsonl --sha FULL_SHA --output LOCAL_DIRECTORY`.
@@ -277,9 +278,8 @@ repository/path exclusions to avoid review.
    are skipped there so every PR is not blocked on an impossible issue link.
 4. Each caller pins the shared action to a full reviewed commit SHA. Before
    merging the rollout callers or activating the pilot, verify that commit is
-   present on `kubescape/workflows` `main` and contains the action. The current
-   rollout depends on `kubescape/workflows#110`; its PR-branch SHA is not a
-   substitute for this check. Squash or rebase merging can change commit SHAs:
+   present on `kubescape/workflows` `main` and contains the action with the
+   `assignment-pilot` input. Squash or rebase merging can change commit SHAs:
    select a commit from `main` after merge and update every caller if necessary,
    including the disabled caller bundled with the shared action itself.
    The action executes from its downloaded directory and never checks out the PR.
@@ -353,7 +353,7 @@ removing it causes pending assignment commands to replace each other.
 
 ## Reproducible review evidence
 
-Run `node --test --test-name-pattern=kubevuln .github/actions/contribution-policy/tests/policy.test.cjs`
+Run `node --test --test-name-pattern='assignment pilot' .github/actions/contribution-policy/tests/policy.test.cjs`
 for the opt-in pilot. The historical proofs below exercise the default rules.
 
 Run from the workflows checkout with Node.js and Git available:

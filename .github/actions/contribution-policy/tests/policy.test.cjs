@@ -3579,17 +3579,28 @@ test('repeated triage and assignment events leave one consistent state', async (
   assert.equal(replies(f).length, 1);
 });
 
-// Kubevuln assignment pilot
-const pilotRun = args => run({ ...args, kubevulnPilot: true });
-function pilotFixture(issues = [issue(1)]) {
-  const f = fixture({ issues, repository: 'kubescape/kubevuln', policyRun: pilotRun });
+// Run the same assignment and PR scenarios independently in both pilot repositories.
+const pilotRun = args => run({ ...args, assignmentPilot: true });
+function pilotTest(name, check) {
+  for (const repository of ['kubescape/kubevuln', 'kubescape/kubescape']) {
+    test(`assignment pilot (${repository}) ${name}`, () => check(repository));
+  }
+}
+const inactivePilotCases = repository => [
+  { repository, policyRun: run },
+  { repository: 'kubescape/other', policyRun: pilotRun },
+  { repository: repository.replace('kubescape/', 'fork/'), policyRun: pilotRun },
+];
+
+function pilotFixture(repository, issues = [issue(1)]) {
+  const f = fixture({ issues, repository, policyRun: pilotRun });
   f.state.permissions.set('tara', 'triage');
   if (hasNamed(1, f, NEEDS)) f.state.events.set(1, []);
   return f;
 }
 
-test('kubevuln assignment rules require both the repository and the opt-in', async () => {
-  for (const options of [{ repository: 'kubescape/kubevuln' }, { policyRun: pilotRun }, { repository: 'fork/kubevuln', policyRun: pilotRun }]) {
+pilotTest('requires both the repository and the opt-in for assignment', async repository => {
+  for (const options of inactivePilotCases(repository)) {
     const f = fixture({ issues: [issue(1)], ...options });
     await f.command(1, '/assign-me');
     assert.deepEqual(names(f), []);
@@ -3597,27 +3608,27 @@ test('kubevuln assignment rules require both the repository and the opt-in', asy
   }
 });
 
-test('kubevuln allows anyone to assign themselves or another contributor after triage', async () => {
+pilotTest('allows anyone to assign themselves or another contributor after triage', async repository => {
   for (const [command, target] of [['/assign-me', 'alice'], ['/assign @alice', 'alice'], ['/assign @bob', 'bob']]) {
-    const f = pilotFixture();
+    const f = pilotFixture(repository);
     await f.command(1, command);
     assert.deepEqual(names(f), [target], command);
     assert.ok(hasNamed(1, f, config.assignedLabel));
   }
   for (const target of ['alice', 'bob']) {
-    const f = pilotFixture();
+    const f = pilotFixture(repository);
     await uiAssign(f, 'alice', target);
     assert.deepEqual(names(f), [target]);
     assert.ok(hasNamed(1, f, config.assignedLabel));
   }
 });
 
-test('kubevuln only lets triagers and maintainers clear needs-triage by assigning', async () => {
+pilotTest('only lets triagers and maintainers clear needs-triage by assigning', async repository => {
   for (const actor of ['alice', 'tara', 'maintainer']) {
     const allowed = actor !== 'alice';
     for (const target of [actor, 'bob']) {
       for (const path of ['command', 'UI']) {
-        const f = pilotFixture([issue(1, { labels: [label(NEEDS)] })]);
+        const f = pilotFixture(repository, [issue(1, { labels: [label(NEEDS)] })]);
         if (path === 'UI') await uiAssign(f, actor, target);
         else await f.command(1, actor === target ? '/assign-me' : '/assign @bob', actor);
         const name = `${path}: ${actor} assigns ${target}`;
@@ -3629,11 +3640,11 @@ test('kubevuln only lets triagers and maintainers clear needs-triage by assignin
   }
 });
 
-test('kubevuln applies the five-issue and two-per-beginner-label limits before clearing triage', async () => {
+pilotTest('applies the five-issue and two-per-beginner-label limits before clearing triage', async repository => {
   for (const [count, labels, allowed] of [[4, [], true], [5, [], false], [2, [label('good first issue')], false]]) {
     const held = Array.from({ length: count }, (_, i) => issue(i + 2, { assignees: [user('bob')], labels }));
     for (const path of ['command', 'UI']) {
-      const f = pilotFixture([issue(1, { labels: [label(NEEDS), ...labels] }), ...held]);
+      const f = pilotFixture(repository, [issue(1, { labels: [label(NEEDS), ...labels] }), ...held]);
       if (path === 'UI') await uiAssign(f, 'tara', 'bob');
       else await f.command(1, '/assign @bob', 'tara');
       assert.deepEqual(names(f), allowed ? ['bob'] : [], `${path}: ${count} held`);
@@ -3642,8 +3653,8 @@ test('kubevuln applies the five-issue and two-per-beginner-label limits before c
   }
 });
 
-test('kubevuln rolls back a UI assignment if removing needs-triage fails', async () => {
-  const f = pilotFixture([issue(1, { labels: [label(NEEDS)] })]);
+pilotTest('rolls back a UI assignment if removing needs-triage fails', async repository => {
+  const f = pilotFixture(repository, [issue(1, { labels: [label(NEEDS)] })]);
   f.github.rest.issues.removeLabel = async () => { throw new Error('Service Unavailable'); };
   await assert.rejects(uiAssign(f, 'tara', 'bob'), /Service Unavailable/);
   assert.deepEqual(names(f), []);
@@ -3651,8 +3662,8 @@ test('kubevuln rolls back a UI assignment if removing needs-triage fails', async
   assert.ok(!hasNamed(1, f, config.assignedLabel));
 });
 
-test('kubevuln still requires a maintainer to unassign another contributor', async () => {
-  const f = pilotFixture([issue(1, { assignees: [user('bob')] })]);
+pilotTest('still requires a maintainer to unassign another contributor', async repository => {
+  const f = pilotFixture(repository, [issue(1, { assignees: [user('bob')] })]);
   for (const actor of ['alice', 'tara']) {
     await f.command(1, '/unassign @bob', actor);
     assert.deepEqual(names(f), ['bob']);
@@ -3662,18 +3673,18 @@ test('kubevuln still requires a maintainer to unassign another contributor', asy
 });
 
 // Return PRs newest first. Even drafts and PRs missing a link occupy a slot.
-function pilotPRFixture(options = {}) {
+function pilotPRFixture(repository, options = {}) {
   const prs = [
     pr(15), pr(14, { body: 'Refs #2' }), pr(13, { body: '' }), pr(12, { body: '' }),
     pr(11, { body: '', draft: true }), pr(10, { body: 'Refs #3', created_at: date(0) }),
   ];
   const issues = [both(), ...[2, 3].map(n => issue(n, { assignees: [user('alice')] }))];
-  return fixture({ repository: 'kubescape/kubevuln', policyRun: pilotRun, prs, issues, ...options });
+  return fixture({ repository, policyRun: pilotRun, prs, issues, ...options });
 }
 const latestCheck = (f, n) => f.state.checkWrites.findLast(w => w.head_sha === f.state.prs.get(n).head.sha);
 
-test('kubevuln counts the five oldest open PRs per author since rollout and leaves the sixth open', async () => {
-  const f = pilotPRFixture();
+pilotTest('counts the five oldest open PRs per author since rollout and leaves the sixth open', async repository => {
+  const f = pilotPRFixture(repository);
   f.state.prs.set(9, pr(9, { body: '', created_at: date(-1) }));
   f.state.prs.set(8, bobPR(8, { body: '' }));
   await openedEvent(f, 15);
@@ -3684,9 +3695,9 @@ test('kubevuln counts the five oldest open PRs per author since rollout and leav
   assert.equal(f.state.prs.get(15).state, 'open');
 });
 
-test('kubevuln rechecks the sixth PR when an unrelated PR closes, merges or reopens', async () => {
+pilotTest('rechecks the sixth PR when an unrelated PR closes, merges or reopens', async repository => {
   for (const merged of [false, true]) {
-    const f = pilotPRFixture();
+    const f = pilotPRFixture(repository);
     await openedEvent(f, 15);
     assert.equal(latestCheck(f, 15).conclusion, 'failure');
     const earlier = Object.assign(f.state.prs.get(10), { state: 'closed', closed_at: date(12), merged });
@@ -3701,22 +3712,22 @@ test('kubevuln rechecks the sixth PR when an unrelated PR closes, merges or reop
   }
 });
 
-test('the PR limit only applies to opted-in kubevuln contributors', async () => {
-  for (const options of [{ policyRun: run }, { repository: 'kubescape/kubescape' }, { repository: 'fork/kubevuln' }]) {
-    const f = pilotPRFixture(options);
+pilotTest('limits PRs only for contributors in opted-in repositories', async repository => {
+  for (const options of inactivePilotCases(repository)) {
+    const f = pilotPRFixture(repository, options);
     await openedEvent(f, 15);
     assert.equal(latestCheck(f, 15).conclusion, 'success');
   }
   for (const author of [user('maintainer'), user('bot', 'Bot')]) {
-    const f = pilotPRFixture();
+    const f = pilotPRFixture(repository);
     for (const pull of f.state.prs.values()) pull.user = author;
     await openedEvent(f, 15);
     assert.equal(latestCheck(f, 15).conclusion, 'success', author.login);
   }
 });
 
-test('an over-limit kubevuln PR cannot block another assignee until a slot opens', async () => {
-  const f = pilotPRFixture();
+pilotTest('prevents over-limit PRs from blocking another assignee until a slot opens', async repository => {
+  const f = pilotPRFixture(repository);
   f.state.prs.set(16, bobPR(16));
   await openedEvent(f, 16);
   assert.equal(f.state.prs.get(16).state, 'open');
@@ -3727,9 +3738,9 @@ test('an over-limit kubevuln PR cannot block another assignee until a slot opens
   assert.equal(f.state.prs.get(16).state, 'closed');
 });
 
-test('kubevuln keeps triage when the assignment fails or the label cannot be cleared', async () => {
+pilotTest('keeps triage when the assignment fails or the label cannot be cleared', async repository => {
   for (const failure of ['dropped', 'label']) {
-    const f = pilotFixture([issue(1, { labels: [label(NEEDS)] })]);
+    const f = pilotFixture(repository, [issue(1, { labels: [label(NEEDS)] })]);
     if (failure === 'dropped') {
       f.github.rest.issues.addAssignees = async () => ({ data: issue(1) });
       await f.command(1, '/assign @bob', 'tara');
@@ -3744,15 +3755,15 @@ test('kubevuln keeps triage when the assignment fails or the label cannot be cle
   }
 });
 
-test('kubevuln does not displace an existing assignee or clear triage for a second assignee', async () => {
-  const f = pilotFixture([issue(1, { assignees: [user('alice')], labels: [label(NEEDS)] })]);
+pilotTest('does not displace an existing assignee or clear triage for a second assignee', async repository => {
+  const f = pilotFixture(repository, [issue(1, { assignees: [user('alice')], labels: [label(NEEDS)] })]);
   await uiAssign(f, 'tara', 'bob');
   assert.deepEqual(names(f), ['alice']);
   assert.ok(hasNamed(1, f, NEEDS));
 });
 
-test('kubevuln rechecks capacity immediately after the bot closes an earlier PR', async () => {
-  const f = pilotPRFixture();
+pilotTest('rechecks capacity immediately after the bot closes an earlier PR', async repository => {
+  const f = pilotPRFixture(repository);
   await openedEvent(f, 15);
   assert.equal(latestCheck(f, 15).conclusion, 'failure');
   f.state.issues.get(3).assignees = [];
@@ -3762,9 +3773,9 @@ test('kubevuln rechecks capacity immediately after the bot closes an earlier PR'
   assert.equal(latestCheck(f, 15).conclusion, 'success');
 });
 
-test('kubevuln rechecks previously validated duplicates after one or more inactivity closures', async () => {
+pilotTest('rechecks previously validated duplicates after one or more inactivity closures', async repository => {
   for (const count of [1, 2]) {
-    const f = pilotPRFixture();
+    const f = pilotPRFixture(repository);
     f.state.prs.set(16, bobPR(16));
     request(f);
     if (count === 2) request(f, { number: 11, commit: f.state.prs.get(11).head.sha });
@@ -3775,8 +3786,8 @@ test('kubevuln rechecks previously validated duplicates after one or more inacti
   }
 });
 
-test('kubevuln respects triage reopened during a command or after a UI assignment', async () => {
-  const f = pilotFixture();
+pilotTest('respects triage reopened during a command or after a UI assignment', async repository => {
+  const f = pilotFixture(repository);
   const list = f.github.rest.issues.listForRepo;
   f.github.rest.issues.listForRepo = async args => {
     f.state.issues.get(1).labels.push(label(NEEDS));
@@ -3786,7 +3797,7 @@ test('kubevuln respects triage reopened during a command or after a UI assignmen
   assert.deepEqual(names(f), []);
   assert.ok(hasNamed(1, f, NEEDS));
 
-  const g = pilotFixture();
+  const g = pilotFixture(repository);
   await uiAssign(g, 'tara', 'bob');
   g.state.issues.get(1).labels.push(label(NEEDS));
   g.state.events.get(1).push({ id: nextEvent++, event: 'labeled', label: label(NEEDS), actor: user('maintainer') });
@@ -3795,9 +3806,9 @@ test('kubevuln respects triage reopened during a command or after a UI assignmen
   assert.ok(hasNamed(1, g, NEEDS));
 });
 
-test('kubevuln recovery respects both the issue limit and the open PR limit', async () => {
+pilotTest('respects both limits when restoring an assignment', async repository => {
   for (const [held, earlier, restored] of [[4, 4, true], [5, 4, false], [4, 5, false]]) {
-    const f = await staleClosedAt({ repository: 'kubescape/kubevuln', policyRun: pilotRun });
+    const f = await staleClosedAt({ repository, policyRun: pilotRun });
     for (let i = 0; i < held; i++) f.state.issues.set(20 + i, issue(20 + i, { assignees: [user('alice')] }));
     for (let i = 0; i < earlier; i++) f.state.prs.set(5 + i, pr(5 + i, { body: '' }));
     await reopen(f, ms(17));

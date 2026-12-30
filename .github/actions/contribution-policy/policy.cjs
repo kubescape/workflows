@@ -69,7 +69,7 @@ function assignmentActivity(events, comments, user) {
     .map(c => time(c.updated_at ?? c.created_at)));
 }
 
-async function run({ github, context, core, start, now = Date.now(), kubevulnPilot = false }) {
+async function run({ github, context, core, start, now = Date.now(), assignmentPilot = false }) {
   const startsAt = time(start);
   if (!startsAt || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(start) ||
     new Date(startsAt).toISOString() !== start.replace(/(?<!\.\d{3})Z$/, '.000Z')) {
@@ -78,8 +78,8 @@ async function run({ github, context, core, start, now = Date.now(), kubevulnPil
   if (now < startsAt) return;
   const repo = context.repo;
   const repository = `${repo.owner}/${repo.repo}`;
-  const pilot = kubevulnPilot && repository.toLowerCase() === 'kubescape/kubevuln';
-  const policy = pilot ? { ...config, ...config.kubevulnPilot } : config;
+  const pilot = assignmentPilot && ['kubescape/kubevuln', 'kubescape/kubescape'].includes(repository.toLowerCase());
+  const policy = pilot ? { ...config, ...config.assignmentPilot } : config;
   const url = `https://github.com/${repository}`;
   const api = github.rest;
   const issuesEnabled = context.payload.repository?.has_issues !== false;
