@@ -101,9 +101,12 @@ async function run({ github, context, core, start, now = Date.now(), assignmentP
     // Count drafts too. PR numbers give reopened PRs their original place.
     return countedPRs(await openPRs(), pr.user.login).filter(p => p.number < pr.number).length >= policy.maxOpenPRs;
   }
-  const latestAssignment = async (number, user) => (await events(number))
+  const latestAssignmentIn = (timeline, user) => timeline
     .filter(e => ['assigned', 'unassigned'].includes(e.event) && sameUser(e.assignee?.login, user))
     .sort((a, b) => b.id - a.id)[0];
+  const latestAssignment = async (number, user) => latestAssignmentIn(await events(number), user);
+  const triageAddedAfter = (timeline, assignment) => timeline.some(e => e.id > assignment.id &&
+    e.event === 'labeled' && e.label?.name === config.needsTriageLabel && e.actor?.login !== BOT);
   const errors = [];
   // Reports a failure at the end of the run instead of stopping it; returns whether `work` succeeded.
   async function attempt(description, work) {
@@ -162,19 +165,24 @@ async function run({ github, context, core, start, now = Date.now(), assignmentP
     if (!current.assignees.length) await removeLabel(number, config.assignedLabel);
     else if (hasLabel(current, config.assignedLabel) || await assignedSinceRollout(current)) await addLabel(number, config.assignedLabel);
   }
-  async function ensureTriage(number) {
+  async function ensureTriage(number, openedIssue) {
     const issue = await getIssue(number);
-    // In the pilot, respect an explicit triage label even on a maintainer's
-    // issue. The opened event still handles the initial template label.
-    if (pilot && hasLabel(issue, config.needsTriageLabel) &&
-        !(context.eventName === 'issues' && context.payload.action === 'opened' && context.payload.issue.number === number)) return issue;
-    // Templates may already have added the label. Maintainer-authored issues
-    // are triaged by their author, including when another event arrives first.
-    if (!issue.pull_request && issue.state === 'open' && time(issue.created_at) >= startsAt && await maintainer(issue.user.login)) {
+    if (issue.pull_request || issue.state !== 'open' || time(issue.created_at) < startsAt) return issue;
+    const labeled = hasLabel(issue, config.needsTriageLabel);
+    if (pilot && labeled && (!openedIssue || !hasLabel(openedIssue, config.needsTriageLabel))) return issue;
+    if (await maintainer(issue.user.login)) {
+      // An opened event may be delayed or replayed. Only remove the original
+      // template label, never a later decision to reopen triage.
+      if (pilot) {
+        if (!labeled) return issue;
+        const changed = (await events(number)).some(e => e.label?.name === config.needsTriageLabel &&
+          (e.event === 'unlabeled' || (e.event === 'labeled' && time(e.created_at) > time(issue.created_at))));
+        if (changed) return issue;
+      }
       await removeLabel(number, config.needsTriageLabel);
       return getIssue(number);
     }
-    if (issue.pull_request || issue.state !== 'open' || time(issue.created_at) < startsAt || hasLabel(issue, config.needsTriageLabel)) return issue;
+    if (labeled) return issue;
     // Label absence alone is not triage: the opened event may still be queued.
     if (!(await events(number)).some(e => e.event === 'unlabeled' && e.label?.name === config.needsTriageLabel)) {
       await addLabel(number, config.needsTriageLabel);
@@ -922,7 +930,7 @@ async function run({ github, context, core, start, now = Date.now(), assignmentP
   const { payload, eventName } = context;
   if (eventName === 'issues' && payload.action === 'opened') {
     if (time(payload.issue.created_at) >= startsAt) {
-      await ensureTriage(payload.issue.number);
+      await ensureTriage(payload.issue.number, payload.issue);
     }
   }
   if (eventName === 'issue_comment') await handleCommand(payload);
@@ -946,12 +954,8 @@ async function run({ github, context, core, start, now = Date.now(), assignmentP
     if (target && assignedTo(current, target)) {
       let synced = false;
       const timeline = await events(number);
-      const latest = timeline.filter(e => ['assigned', 'unassigned'].includes(e.event) && sameUser(e.assignee?.login, target))
-        .sort((a, b) => b.id - a.id)[0];
-      // A queued event must not undo a newer assignment or a later decision to reopen triage.
-      const relabeled = pilot && timeline.some(e => e.id > latest?.id && e.event === 'labeled' &&
-        e.label?.name === config.needsTriageLabel && e.actor?.login !== BOT);
-      if (!relabeled && latest?.event === 'assigned' && time(latest.created_at) >= startsAt && sameUser(latest.actor?.login, payload.sender?.login)) {
+      const latest = latestAssignmentIn(timeline, target);
+      if (latest?.event === 'assigned' && time(latest.created_at) >= startsAt && sameUser(latest.actor?.login, payload.sender?.login)) {
         const actor = latest.actor.login;
         let problem = '';
         if (!pilot && sameUser(actor, target)) problem = 'Self-assignment is not allowed. Please ask another maintainer to assign you.';
@@ -961,9 +965,16 @@ async function run({ github, context, core, start, now = Date.now(), assignmentP
           const assignments = await list(api.issues.listForRepo, { state: 'open', assignee: target });
           const assignees = pilot ? current.assignees.filter(a => !sameUser(a.login, target)) : [];
           const canTriage = await canTriageOnAssignment(current, actor);
-          problem = assignmentProblem({ ...current, assignees }, target, assignments.filter(i => i.number !== number), policy, { canTriage });
-          if (!problem && canTriage && (await latestAssignment(number, target))?.id === latest.id) {
-            if (!await attempt(`Triage of #${number}`, () => completeTriage(number, target))) {
+          // A later triage decision does not invalidate an earlier assignment
+          // or exempt it from capacity, beginner-label and occupancy checks.
+          const relabeled = pilot && triageAddedAfter(timeline, latest);
+          const triagedAtAssignment = relabeled && !hasLabel(payload.issue, config.needsTriageLabel);
+          problem = assignmentProblem({ ...current, assignees }, target, assignments.filter(i => i.number !== number),
+            policy, { canTriage: canTriage || triagedAtAssignment });
+          if (!problem && canTriage && !relabeled) {
+            const fresh = await events(number);
+            const unchanged = latestAssignmentIn(fresh, target)?.id === latest.id && !triageAddedAfter(fresh, latest);
+            if (unchanged && !await attempt(`Triage of #${number}`, () => completeTriage(number, target))) {
               problem = 'Triage could not be completed, so this assignment was reverted.';
             }
           }

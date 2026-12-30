@@ -3241,14 +3241,17 @@ function rulesFixture(issues, { events } = {}) {
   }
   return f;
 }
-// An assignment made in GitHub's UI or API, followed by its issues.assigned event.
-async function uiAssign(f, actor, target, n = 1) {
+// Snapshot the UI assignment so a test can delay delivery of issues.assigned.
+function queueUiAssignment(f, actor, target, n = 1) {
   const event = { id: nextEvent++, event: 'assigned', actor: user(actor), assignee: user(target), created_at: date(12) };
   f.state.events.get(n).push(event);
   f.state.issues.get(n).assignees.push(user(target));
-  const payload = { action: 'assigned', issue: structuredClone(f.state.issues.get(n)), assignee: user(target), sender: user(actor) };
-  f.lastAssigned = payload;
-  await f.execute('issues', payload);
+  f.lastAssigned = { action: 'assigned', issue: structuredClone(f.state.issues.get(n)), assignee: user(target), sender: user(actor) };
+  return event;
+}
+async function uiAssign(f, actor, target, n = 1) {
+  const event = queueUiAssignment(f, actor, target, n);
+  await f.execute('issues', f.lastAssigned);
   return event;
 }
 // A maintainer triages: GitHub removes the label and records the removal.
@@ -3786,6 +3789,63 @@ pilotTest('rechecks previously validated duplicates after one or more inactivity
   }
 });
 
+function reopenTriage(f) {
+  f.state.issues.get(1).labels.push(label(NEEDS));
+  f.state.events.get(1).push({ id: nextEvent++, event: 'labeled', label: label(NEEDS), actor: user('maintainer'), created_at: date(12) });
+}
+
+pilotTest('checks queued UI assignments against limits and existing assignees after relabeling', async repository => {
+  const beginner = [label('good first issue')];
+  for (const [count, labels, assignees, reason] of [
+    [5, [], [], /5 active issue assignments/],
+    [2, beginner, [], /good first issue/],
+    [0, [], [user('alice')], /already has an assignee/],
+  ]) {
+    const held = Array.from({ length: count }, (_, i) => issue(i + 2, { assignees: [user('bob')], labels }));
+    const f = pilotFixture(repository, [issue(1, { labels, assignees }), ...held]);
+    queueUiAssignment(f, 'tara', 'bob');
+    reopenTriage(f);
+    await f.execute('issues', f.lastAssigned);
+    assert.deepEqual(names(f), assignees.map(a => a.login));
+    assert.match(lastNote(f), reason);
+    assert.ok(hasNamed(1, f, NEEDS));
+    assert.equal(hasNamed(1, f, config.assignedLabel), assignees.length > 0);
+  }
+});
+
+pilotTest('clears only the original template label on a delayed opening event', async repository => {
+  for (const initial of [false, true]) {
+    const original = issue(1, { user: user('maintainer'), labels: initial ? [label(NEEDS)] : [] });
+    const f = pilotFixture(repository, [original]);
+    f.state.events.set(1, []);
+    const opened = { action: 'opened', issue: original };
+    if (initial) {
+      f.state.events.get(1).push({ id: nextEvent++, event: 'labeled', label: label(NEEDS), created_at: original.created_at });
+      await f.execute('issues', opened);
+      assert.ok(!hasNamed(1, f, NEEDS));
+      triageNow(f);
+    }
+    reopenTriage(f);
+    await f.execute('issues', opened);
+    assert.ok(hasNamed(1, f, NEEDS));
+    await f.command(1, '/assign-me');
+    assert.deepEqual(names(f), []);
+  }
+});
+
+pilotTest('preserves triage reapplied while a UI assignment is being checked', async repository => {
+  const f = pilotFixture(repository, [issue(1, { labels: [label(NEEDS)] })]);
+  const list = f.github.rest.issues.listForRepo;
+  f.github.rest.issues.listForRepo = async args => {
+    triageNow(f);
+    reopenTriage(f);
+    return list(args);
+  };
+  await uiAssign(f, 'tara', 'bob');
+  assert.deepEqual(names(f), ['bob']);
+  assert.ok(hasNamed(1, f, NEEDS));
+});
+
 pilotTest('respects triage reopened during a command or after a UI assignment', async repository => {
   const f = pilotFixture(repository);
   const list = f.github.rest.issues.listForRepo;
@@ -3797,13 +3857,14 @@ pilotTest('respects triage reopened during a command or after a UI assignment', 
   assert.deepEqual(names(f), []);
   assert.ok(hasNamed(1, f, NEEDS));
 
-  const g = pilotFixture(repository);
-  await uiAssign(g, 'tara', 'bob');
-  g.state.issues.get(1).labels.push(label(NEEDS));
-  g.state.events.get(1).push({ id: nextEvent++, event: 'labeled', label: label(NEEDS), actor: user('maintainer') });
-  await g.execute('issues', g.lastAssigned);
-  assert.deepEqual(names(g), ['bob']);
-  assert.ok(hasNamed(1, g, NEEDS));
+  for (const actor of ['alice', 'tara']) {
+    const g = pilotFixture(repository);
+    await uiAssign(g, actor, 'bob');
+    reopenTriage(g);
+    await g.execute('issues', g.lastAssigned);
+    assert.deepEqual(names(g), ['bob']);
+    assert.ok(hasNamed(1, g, NEEDS));
+  }
 });
 
 pilotTest('respects both limits when restoring an assignment', async repository => {
