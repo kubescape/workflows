@@ -5,6 +5,10 @@
   "staleLabel": "status: stale",
   "cleanupLabel": "status: policy-release-pending",
   "maxAssignments": 3,
+  "assignmentPilot": {
+    "maxAssignments": 5,
+    "maxOpenPRs": 5
+  },
   "beginnerLabels": ["good first issue", "good second issue"],
   "maxBeginnerAssignmentsPerLabel": 2,
   "inactivityReminderDays": 7,

@@ -2,6 +2,7 @@
 
 const config = require('./config.json');
 const DAY = 86_400_000;
+const TEMPLATE_LABEL_DELAY_MS = 2_000;
 const BOT = 'github-actions[bot]';
 const CHECK = 'Contribution policy';
 const sameUser = (a, b) => a?.toLowerCase() === b?.toLowerCase();
@@ -27,13 +28,15 @@ function issueLinks(body, repository) {
   return [...links.values()];
 }
 
-// Triage is decided by the `status: needs-triage` label (see ensureTriage): an assignment
-// event, accepted or reversed, is never evidence of triage. A limit problem is phrased to the
-// assignee, or with `toAssignee: false` to the maintainer who tried to assign them.
-function assignmentProblem(issue, user, assignments, policy = config, { toAssignee = true } = {}) {
+function assignmentProblem(issue, user, assignments, policy = config, { toAssignee = true, canTriage = false } = {}) {
   if (issue.state !== 'open') return 'This issue is closed.';
-  if (hasLabel(issue, policy.needsTriageLabel)) return 'Please wait for a maintainer to triage this issue.';
+  if (!canTriage && hasLabel(issue, policy.needsTriageLabel)) return policy.allowSelfAssignment
+    ? 'Please wait for triage, then use `/assign-me` or `/assign @user`.'
+    : 'Please wait for a maintainer to triage this issue.';
   if (issue.assignees.length) return 'This issue already has an assignee. Please coordinate with them first.';
+  return assignmentLimit(issue, user, assignments, policy, toAssignee);
+}
+function assignmentLimit(issue, user, assignments, policy, toAssignee = true) {
   const active = assignments.filter(i => !i.pull_request && i.state === 'open' && assignedTo(i, user));
   if (active.length >= policy.maxAssignments) {
     return toAssignee ? `You already have ${policy.maxAssignments} active issue assignments. Finish or release one first.`
@@ -69,7 +72,7 @@ function assignmentActivity(events, comments, user) {
     .map(c => time(c.updated_at ?? c.created_at)));
 }
 
-async function run({ github, context, core, start, now = Date.now() }) {
+async function run({ github, context, core, start, now = Date.now(), assignmentPilot = false }) {
   const startsAt = time(start);
   if (!startsAt || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(start) ||
     new Date(startsAt).toISOString() !== start.replace(/(?<!\.\d{3})Z$/, '.000Z')) {
@@ -78,6 +81,8 @@ async function run({ github, context, core, start, now = Date.now() }) {
   if (now < startsAt) return;
   const repo = context.repo;
   const repository = `${repo.owner}/${repo.repo}`;
+  const pilot = assignmentPilot && ['kubescape/kubevuln', 'kubescape/kubescape'].includes(repository.toLowerCase());
+  const policy = pilot ? { ...config, ...config.assignmentPilot, allowSelfAssignment: true } : config;
   const url = `https://github.com/${repository}`;
   const api = github.rest;
   const issuesEnabled = context.payload.repository?.has_issues !== false;
@@ -93,21 +98,40 @@ async function run({ github, context, core, start, now = Date.now() }) {
     }
     return openPRSnapshot;
   };
-  const latestAssignment = async (number, user) => (await events(number))
+  const countedPRs = (prs, user) => prs.filter(p => sameUser(p.user.login, user) && time(p.created_at) >= startsAt);
+  async function overPRLimit(pr) {
+    if (!pilot || !issuesEnabled || time(pr.created_at) < startsAt || pr.user.type === 'Bot' || await maintainer(pr.user.login)) return false;
+    // Count drafts too. PR numbers give reopened PRs their original place.
+    return countedPRs(await openPRs(), pr.user.login).filter(p => p.number < pr.number).length >= policy.maxOpenPRs;
+  }
+  const latestAssignmentIn = (timeline, user) => timeline
     .filter(e => ['assigned', 'unassigned'].includes(e.event) && sameUser(e.assignee?.login, user))
     .sort((a, b) => b.id - a.id)[0];
+  const latestAssignment = async (number, user) => latestAssignmentIn(await events(number), user);
+  const triageAddedAfter = (timeline, assignment) => timeline.some(e => e.id > assignment.id &&
+    e.event === 'labeled' && e.label?.name === config.needsTriageLabel && e.actor?.login !== BOT);
   const errors = [];
+  function reportErrors() {
+    if (errors.length) throw new AggregateError(errors, errors.map(e => e.message).join('\n'));
+  }
   // Reports a failure at the end of the run instead of stopping it; returns whether `work` succeeded.
   async function attempt(description, work) {
     try { await work(); return true; } catch (error) { errors.push(new Error(`${description}: ${error.message}`, { cause: error })); return false; }
   }
   const permissionCache = new Map();
-  async function maintainer(login) {
+  async function permission(login) {
     if (!permissionCache.has(login)) {
       const { data } = await api.repos.getCollaboratorPermissionLevel({ ...repo, username: login });
-      permissionCache.set(login, ['admin', 'maintain', 'write'].includes(data.permission));
+      permissionCache.set(login, data);
     }
     return permissionCache.get(login);
+  }
+  const maintainer = async login => ['admin', 'maintain', 'write'].includes((await permission(login)).permission);
+  // GitHub reports triage as read in the legacy permission field. This role
+  // can complete triage by assigning, without gaining other maintainer rights.
+  async function canTriageOnAssignment(issue, actor) {
+    return pilot && hasLabel(issue, config.needsTriageLabel) &&
+      (await maintainer(actor) || (await permission(actor)).role_name === 'triage');
   }
   const botComment = (comment, marker) => comment.user.login === BOT && comment.user.type === 'Bot' && comment.body?.startsWith(marker);
   async function say(number, key, text) {
@@ -123,8 +147,8 @@ async function run({ github, context, core, start, now = Date.now() }) {
   async function addLabel(number, label) {
     if (!hasLabel(await getIssue(number), label)) await api.issues.addLabels({ ...repo, issue_number: number, labels: [label] });
   }
-  async function removeLabel(number, label) {
-    if (!hasLabel(await getIssue(number), label)) return;
+  async function removeLabel(number, label, issue) {
+    if (!hasLabel(issue ?? await getIssue(number), label)) return;
     try { await api.issues.removeLabel({ ...repo, issue_number: number, name: label }); } catch (error) {
       if (error.status !== 404) throw error; // Already removed by someone else.
     }
@@ -147,15 +171,26 @@ async function run({ github, context, core, start, now = Date.now() }) {
     if (!current.assignees.length) await removeLabel(number, config.assignedLabel);
     else if (hasLabel(current, config.assignedLabel) || await assignedSinceRollout(current)) await addLabel(number, config.assignedLabel);
   }
-  async function ensureTriage(number) {
+  async function ensureTriage(number, openedIssue) {
     const issue = await getIssue(number);
-    // Templates may already have added the label. Maintainer-authored issues
-    // are triaged by their author, including when another event arrives first.
-    if (!issue.pull_request && issue.state === 'open' && time(issue.created_at) >= startsAt && await maintainer(issue.user.login)) {
+    if (issue.pull_request || issue.state !== 'open' || time(issue.created_at) < startsAt) return issue;
+    const labeled = hasLabel(issue, config.needsTriageLabel);
+    if (pilot && labeled && (!openedIssue || !hasLabel(openedIssue, config.needsTriageLabel))) return issue;
+    if (await maintainer(issue.user.login)) {
+      // An opened event may be delayed or replayed. Only remove the original
+      // template label, never a later decision to reopen triage.
+      if (pilot) {
+        if (!labeled) return issue;
+        // GitHub can stamp a template label a second or two after creation.
+        const cutoff = time(issue.created_at) + TEMPLATE_LABEL_DELAY_MS;
+        const changed = (await events(number)).some(e => e.label?.name === config.needsTriageLabel &&
+          (e.event === 'unlabeled' || (e.event === 'labeled' && time(e.created_at) > cutoff)));
+        if (changed) return issue;
+      }
       await removeLabel(number, config.needsTriageLabel);
       return getIssue(number);
     }
-    if (issue.pull_request || issue.state !== 'open' || time(issue.created_at) < startsAt || hasLabel(issue, config.needsTriageLabel)) return issue;
+    if (labeled) return issue;
     // Label absence alone is not triage: the opened event may still be queued.
     if (!(await events(number)).some(e => e.event === 'unlabeled' && e.label?.name === config.needsTriageLabel)) {
       await addLabel(number, config.needsTriageLabel);
@@ -178,6 +213,35 @@ async function run({ github, context, core, start, now = Date.now() }) {
     const { data } = await api.issues.addAssignees({ ...repo, issue_number: number, assignees: [user] });
     return assignedTo(data, user) || assignedTo(await getIssue(number), user);
   }
+  // Only complete the assignment we observed. A later request for triage wins
+  // even when the assignee hasn't changed.
+  async function completeTriage(number, user, { comment, assignmentId }) {
+    const issue = await getIssue(number);
+    if (!assignedTo(issue, user) || issue.state !== 'open') return false;
+    if (!hasLabel(issue, config.needsTriageLabel)) return true;
+    const timeline = await events(number);
+    const assignment = latestAssignmentIn(timeline, user);
+    if (assignment?.event !== 'assigned') throw new Error(`Could not confirm assignment on #${number}`);
+    const matches = comment
+      ? assignment.actor?.login === BOT && time(assignment.created_at) >= time(comment.created_at)
+      : assignment.id === assignmentId;
+    if (!matches || triageAddedAfter(timeline, assignment)) return true;
+    try {
+      await removeLabel(number, config.needsTriageLabel, issue);
+      if (hasLabel(await getIssue(number), config.needsTriageLabel) && !triageAddedAfter(await events(number), assignment)) {
+        throw new Error(`Triage label still present on #${number}`);
+      }
+    } catch (error) {
+      // The removal may have succeeded before its response or verification failed.
+      await attempt(`Restore triage on #${number}`, () => addLabel(number, config.needsTriageLabel));
+      if (!comment) throw error; // The UI handler owns its rollback.
+      await attempt(`Roll back assignment on #${number}`, () =>
+        unassign(number, user, async () => (await latestAssignment(number, user))?.id === assignment.id));
+      errors.unshift(error);
+      reportErrors();
+    }
+    return true;
+  }
   async function handleCommand(payload) {
     if (payload.issue.pull_request || payload.comment.user.type === 'Bot') return;
     // Read the current comment: queued runs must not execute an edited-away command.
@@ -198,12 +262,12 @@ async function run({ github, context, core, start, now = Date.now() }) {
     }
     const actor = comment.user.login;
     const manual = Boolean(match[2] || match[3]);
-    if (manual && !await maintainer(actor)) {
-      await say(number, key, 'Only maintainers can assign or unassign other contributors.');
+    if (manual && (!pilot || match[3]) && !await maintainer(actor)) {
+      await say(number, key, pilot ? 'Only maintainers can unassign other contributors.' : 'Only maintainers can assign or unassign other contributors.');
       return;
     }
     const user = match[2] ?? match[3] ?? actor;
-    if (match[1] === 'assign-me' || (match[2] && sameUser(user, actor))) {
+    if (!pilot && (match[1] === 'assign-me' || (match[2] && sameUser(user, actor)))) {
       await say(number, key, 'Self-assignment is not allowed. Please ask another maintainer to assign you after triage.');
       return;
     }
@@ -218,12 +282,20 @@ async function run({ github, context, core, start, now = Date.now() }) {
     }
     const issue = await ensureTriage(number);
     if (assignedTo(issue, user)) {
+      // A lost addAssignees response leaves no command reply. Only resume
+      // triage if this command started with the user unassigned.
+      if (!assignedTo(payload.issue, user) && await canTriageOnAssignment(issue, actor) &&
+          !await completeTriage(number, user, { comment })) return;
       await addLabel(number, config.assignedLabel);
       await say(number, key, `@${user}, you are already assigned.`);
       return;
     }
-    // Self-assignment was refused above, so the reply goes to the maintainer, not the assignee.
-    const problem = assignmentProblem(issue, user, await list(api.issues.listForRepo, { state: 'open', assignee: user }), config, { toAssignee: false });
+    const assignments = await list(api.issues.listForRepo, { state: 'open', assignee: user });
+    // Listing assignments can span pages. A maintainer may have reopened
+    // triage or given the issue to someone else in the meantime.
+    const current = pilot ? await getIssue(number) : issue;
+    const canTriage = await canTriageOnAssignment(current, actor);
+    const problem = assignmentProblem(current, user, assignments, policy, { toAssignee: sameUser(actor, user), canTriage });
     if (problem) {
       await say(number, key, addressed(actor, problem));
       return;
@@ -233,9 +305,12 @@ async function run({ github, context, core, start, now = Date.now() }) {
       await say(number, key, `@${actor}, GitHub did not assign ${user}. Check that the username is correct and that the user can be assigned in this repository. Nothing was changed.`);
       return;
     }
+    if (canTriage && !await completeTriage(number, user, { comment })) return;
     await attempt(`Assigned label for #${number}`, () => addLabel(number, config.assignedLabel));
     await say(number, key, `@${user}, assigned. Please share progress or open a linked draft PR. Without progress you will get a reminder after ${config.inactivityReminderDays} days, and the assignment may be released after ${config.inactivityExpiryDays} days, at least ${config.reminderToActionDays} days after that reminder. Use /unassign-me if you cannot continue.`);
   }
+  const selfAssignment = 'After triage, use `/assign-me` on the issue if it is open and unassigned.';
+  const reopenAdvice = `${selfAssignment} Reopen this PR once you are assigned.`;
   async function releaseClosedPR(pr) {
     if (pr.state !== 'closed' || pr.merged || time(pr.created_at) < startsAt || pr.user.type === 'Bot' || await maintainer(pr.user.login)) return;
     const others = await openPRs();
@@ -254,7 +329,7 @@ async function run({ github, context, core, start, now = Date.now() }) {
       const assignment = await latestAssignment(number, pr.user.login);
       if (!assignment || assignment.event !== 'assigned' || time(assignment.created_at) < startsAt || time(assignment.created_at) > time(pr.closed_at)) continue;
       if (!await unassign(number, pr.user.login, async () => (await latestAssignment(number, pr.user.login))?.id === assignment.id)) continue;
-      await say(number, `closed-${pr.number}`, `@${pr.user.login}, your assignment was released because #${pr.number} closed without merging. Ask a maintainer if you want to resume.`);
+      await say(number, `closed-${pr.number}`, `@${pr.user.login}, your assignment was released because #${pr.number} closed without merging. ${pilot ? selfAssignment : 'Ask a maintainer if you want to resume.'}`);
     }
   }
   // A bot-written record of one inactivity closure. It is what later proves that
@@ -291,7 +366,9 @@ async function run({ github, context, core, start, now = Date.now() }) {
     }
   }
   const guide = '\n\nSee the [contribution guide](https://github.com/kubescape/project-governance/blob/main/CONTRIBUTING.md).';
-  const inactivityReason = `Closing because the requested changes received no response for ${config.inactivityExpiryDays} days, including ${config.reminderToActionDays} days after the reminder.\n\nTo continue, reopen this PR. If the linked issue is still open, triaged and unassigned, you are under the assignment limit and no other eligible PR exists for it, your assignment is restored automatically and a new response window starts (reminder after ${config.inactivityReminderDays} days, closure after ${config.inactivityExpiryDays}). Otherwise you will be told why; ask a maintainer to assign you, or coordinate with the current assignee.`;
+  const recoveryAdvice = pilot ? `Otherwise you will be told why. ${selfAssignment} If someone else is assigned, coordinate with them.`
+    : 'Otherwise you will be told why; ask a maintainer to assign you, or coordinate with the current assignee.';
+  const inactivityReason = `Closing because the requested changes received no response for ${config.inactivityExpiryDays} days, including ${config.reminderToActionDays} days after the reminder.\n\nTo continue, reopen this PR. If the linked issue is still open, triaged and unassigned, you are under the assignment limit and no other eligible PR exists for it, your assignment is restored automatically and a new response window starts (reminder after ${config.inactivityReminderDays} days, closure after ${config.inactivityExpiryDays}). ${recoveryAdvice}`;
   // Hidden line on the check comment when its reasons close the PR, so a later run can
   // point to that comment instead of recomputing reasons from state that may have changed.
   const closingReasons = '<!-- kubescape-policy-closing-reasons -->';
@@ -497,8 +574,7 @@ async function run({ github, context, core, start, now = Date.now() }) {
     await releaseClosedPR(await getPR(pr.number));
     if (explained) await removeLabel(pr.number, config.cleanupLabel);
   }
-  // Everything about one linked issue except duplicate detection, so a PR's
-  // eligibility never depends on other PRs. `fetchIssue` decides whether triage
+  // Assess a single link without duplicate detection. `fetchIssue` decides whether triage
   // may be completed (the PR under validation) or the issue is only read.
   async function assessLink(pr, link, fetchIssue) {
     const result = { failures: [], closures: [], issue: null, available: false, unassigned: false };
@@ -512,11 +588,15 @@ async function run({ github, context, core, start, now = Date.now() }) {
     if (issue.pull_request) { result.failures.push(`#${link.number} is a PR, not an issue.`); return result; }
     if (issue.state !== 'open') result.failures.push(`Issue #${link.number} is closed.`);
     if (hasLabel(issue, config.needsTriageLabel)) {
-      result.failures.push(`Issue #${link.number} needs maintainer triage.`);
-      if (link.closes) result.closures.push(`Issue #${link.number} needs maintainer triage before a fixing PR can be reviewed. Please wait for triage and assignment, then reopen this PR.`);
+      const reason = `Issue #${link.number} needs ${pilot ? 'triage' : 'maintainer triage'}`;
+      result.failures.push(`${reason}.`);
+      if (link.closes) result.closures.push(pilot ? `${reason}. ${reopenAdvice}`
+        : `${reason} before a fixing PR can be reviewed. Please wait for triage and assignment, then reopen this PR.`);
     }
     if (!assignedTo(issue, pr.user.login)) {
-      const reason = `You are not assigned to issue #${link.number}. Please ask a maintainer to assign you before this check can pass. Reopening does not assign you by itself: only a PR that the bot closed for inactivity can have its assignment restored automatically, and only when the issue is still free. Otherwise ask a maintainer to assign you.`;
+      const reason = pilot
+        ? `You are not assigned to issue #${link.number}. ${selfAssignment}`
+        : `You are not assigned to issue #${link.number}. Please ask a maintainer to assign you before this check can pass. Reopening does not assign you by itself: only a PR that the bot closed for inactivity can have its assignment restored automatically, and only when the issue is still free. Otherwise ask a maintainer to assign you.`;
       result.failures.push(reason);
       if (link.closes) { result.closures.push(reason); result.unassigned = true; }
     } else if (issue.state === 'open' && !hasLabel(issue, config.needsTriageLabel)) {
@@ -526,7 +606,7 @@ async function run({ github, context, core, start, now = Date.now() }) {
   }
   // A PR may block a later PR only if it would pass every non-duplicate check.
   async function eligible(pr) {
-    if (pr.state !== 'open') return false;
+    if (pr.state !== 'open' || await overPRLimit(pr)) return false;
     const links = issueLinks(pr.body, repository);
     if (!links.length) return false;
     for (const link of links) {
@@ -538,6 +618,9 @@ async function run({ github, context, core, start, now = Date.now() }) {
     const failures = [];
     const closures = [];
     const unassigned = [];
+    if (await overPRLimit(pr)) {
+      failures.push(`You already have ${policy.maxOpenPRs} open PRs ahead of this one in ${repository}. Finish or close an earlier PR to free a slot. Drafts count.`);
+    }
     const links = issueLinks(pr.body, repository);
     if (!links.length) failures.push('Link the issue with `Fixes #number` (or `Refs #number` for partial work).');
     let candidates;
@@ -591,7 +674,9 @@ async function run({ github, context, core, start, now = Date.now() }) {
     // One attempt per closure: a repeated event, or a later unassignment by a maintainer, is never overridden.
     if (discussion.some(c => botComment(c, `<!-- kubescape-policy:${key} -->`))) return false;
     const refuse = async reason => {
-      await say(pr.number, key, `@${user}, your assignment could not be restored automatically: ${reason} Once that is resolved, ask a maintainer to assign you, then reopen this PR.`);
+      const advice = pilot ? reopenAdvice
+        : 'Once that is resolved, ask a maintainer to assign you, then reopen this PR.';
+      await say(pr.number, key, `@${user}, your assignment could not be restored automatically: ${reason} ${advice}`);
       return false;
     };
     const unrecorded = targets.find(n => !record.issues.includes(n));
@@ -601,7 +686,9 @@ async function run({ github, context, core, start, now = Date.now() }) {
       const assignments = await list(api.issues.listForRepo, { state: 'open', assignee: user });
       const current = await getPR(pr.number);
       if (current.state !== 'open' || current.head.sha !== pr.head.sha || current.body !== pr.body) return 'this PR changed while it was being checked.';
-      for (const other of await openPRs(true)) {
+      const open = await openPRs(true);
+      if (await overPRLimit(current)) return `you already have ${policy.maxOpenPRs} open PRs ahead of this one.`;
+      for (const other of open) {
         if (other.number === pr.number || !issueLinks(other.body, repository).some(l => l.number === number)) continue;
         if (await eligible(await getPR(other.number))) return `#${other.number} is already an eligible PR for #${number}.`;
       }
@@ -612,7 +699,7 @@ async function run({ github, context, core, start, now = Date.now() }) {
         throw error;
       }
       if (issue.pull_request) return `#${number} is a PR, not an issue.`;
-      const blocked = assignmentProblem(issue, user, assignments.filter(i => i.number !== number));
+      const blocked = assignmentProblem(issue, user, assignments.filter(i => i.number !== number), policy);
       return blocked ? `#${number}: ${blocked}` : '';
     }
     // The PR must satisfy every other requirement once the assignment exists.
@@ -636,7 +723,7 @@ async function run({ github, context, core, start, now = Date.now() }) {
     const planned = [];
     for (const number of targets) {
       const issue = await getIssue(number);
-      const blocked = assignmentProblem(issue, user, [...held, ...planned]);
+      const blocked = assignmentProblem(issue, user, [...held, ...planned], policy);
       if (blocked) return refuse(`#${number}: ${blocked}`);
       planned.push({ ...issue, assignees: [{ login: user }] });
     }
@@ -712,12 +799,51 @@ async function run({ github, context, core, start, now = Date.now() }) {
       await attempt(`PR #${current.number} follow-up`, async () => {
         // Written before any closure; if the closing explanation later fails, its retry links here.
         if (failures.length) await say(current.number, 'check', `${failures.join('\n\n')}${closures.length ? `\n${closingReasons}` : ''}`);
-        else if ((await comments(current.number)).some(c => botComment(c, '<!-- kubescape-policy:check -->'))) await say(current.number, 'check', 'The issue triage, assignment and duplicate PR checks now pass.');
+        else if ((await comments(current.number)).some(c => botComment(c, '<!-- kubescape-policy:check -->'))) {
+          await say(current.number, 'check', pilot ? 'The contribution policy checks now pass.' : 'The issue triage, assignment and duplicate PR checks now pass.');
+        }
         if (closures.length) {
           const reason = closures[0];
-          await closePR(current, reason, async fresh => (await assessLinks(fresh)).closures.includes(reason));
+          await closePR(current, reason, async fresh => {
+            if (pilot) await openPRs(true);
+            return (await assessLinks(fresh)).closures.includes(reason);
+          });
         }
       });
+    }
+  }
+  // Several queued events may already be visible. Closures can promote later
+  // PRs into the first five. A displaced PR was in the first five, so at most
+  // four other old PRs separate it from the last (re)open ahead of it.
+  async function recheckCapacity(subject) {
+    if (time(subject.created_at) < startsAt || subject.user.type === 'Bot' || await maintainer(subject.user.login)) return;
+    const open = await openPRs();
+    const ranked = countedPRs(open, subject.user.login).sort((a, b) => a.number - b.number);
+    const rank = ranked.findIndex(p => p.number === subject.number);
+    const changed = ranked.filter((p, i) => p.number > subject.number &&
+      (subject.state === 'closed' ? i < policy.maxOpenPRs : i >= policy.maxOpenPRs && i <= rank + policy.maxOpenPRs));
+    // Only later PRs can be blocked by a newly eligible duplicate.
+    const linked = new Map();
+    for (const pr of changed) {
+      for (const { number } of issueLinks(pr.body, repository)) {
+        if (!linked.has(number)) linked.set(number, pr.number);
+      }
+    }
+    const affected = open.filter(p => p.number !== subject.number && (p.head.sha === subject.head.sha ||
+      changed.includes(p) || issueLinks(p.body, repository).some(l => linked.get(l.number) < p.number)));
+    // A bot closure may have followed a check on any of these heads.
+    if (closedByThisRun.has(subject.number)) {
+      for (const pr of affected) checkedHeads.delete(pr.head.sha);
+    }
+    for (const other of affected) {
+      await attempt(`PR #${other.number} limit revalidation`, () => checkPR(other.number));
+    }
+  }
+  async function recheckClosures() {
+    if (!pilot) return;
+    for (const number of closedByThisRun) {
+      const closed = await getPR(number);
+      if (closed.state === 'closed') await recheckCapacity(closed);
     }
   }
   // Keep the Assigned label equal to "has at least one assignee" for open issues.
@@ -783,7 +909,8 @@ async function run({ github, context, core, start, now = Date.now() }) {
             return stillIdle(await getIssue(issue.number));
           });
         if (!released) continue;
-        await say(issue.number, `expired-${assignee.login}-${activity}`, `@${assignee.login}, this assignment was released after ${config.inactivityExpiryDays} days of inactivity. If the issue is still open and unassigned, ask a maintainer to assign you again if you want to continue.`);
+        const advice = pilot ? selfAssignment : 'If the issue is still open and unassigned, ask a maintainer to assign you again if you want to continue.';
+        await say(issue.number, `expired-${assignee.login}-${activity}`, `@${assignee.login}, this assignment was released after ${config.inactivityExpiryDays} days of inactivity. ${advice}`);
       }
     }
   }
@@ -845,10 +972,35 @@ async function run({ github, context, core, start, now = Date.now() }) {
     }, `${state.request.id}-${state.windowStart}`);
   }
 
+  // Reopening restores the issue to each assignee's active count without
+  // emitting a new assignment event. Only reconsider the assignments it restored.
+  async function checkReopenedIssue(issue) {
+    const { number } = issue;
+    const current = await getIssue(number);
+    if (current.state !== 'open' || !current.assignees.length) return;
+    const timeline = await events(number);
+    const reopened = timeline.findLast(e => e.event === 'reopened');
+    if (!reopened) throw new Error(`Could not confirm reopening of #${number}`);
+    for (const { login } of issue.assignees) {
+      if (!assignedTo(current, login)) continue;
+      const assignment = latestAssignmentIn(timeline, login);
+      if (assignment?.event !== 'assigned' || time(assignment.created_at) < startsAt || assignment.id > reopened.id) continue;
+      const held = await list(api.issues.listForRepo, { state: 'open', assignee: login });
+      const problem = assignmentLimit(current, login, held.filter(i => i.number !== number), policy);
+      if (!problem) continue;
+      const released = await unassign(number, login, async () => (await latestAssignment(number, login))?.id === assignment.id,
+        live => live.state === 'open' && assignedTo(live, login));
+      if (released) await say(number, `reopened-${assignment.id}`, `@${login}, reopening this issue exceeded your assignment limit, so it was released. ${problem}`);
+    }
+  }
+
   const { payload, eventName } = context;
+  if (pilot && eventName === 'issues' && payload.action === 'reopened' && payload.issue.assignees.length) {
+    await checkReopenedIssue(payload.issue);
+  }
   if (eventName === 'issues' && payload.action === 'opened') {
     if (time(payload.issue.created_at) >= startsAt) {
-      await ensureTriage(payload.issue.number);
+      await ensureTriage(payload.issue.number, payload.issue);
     }
   }
   if (eventName === 'issue_comment') await handleCommand(payload);
@@ -872,18 +1024,29 @@ async function run({ github, context, core, start, now = Date.now() }) {
     if (target && assignedTo(current, target)) {
       let synced = false;
       const timeline = await events(number);
-      const latest = timeline.filter(e => ['assigned', 'unassigned'].includes(e.event) && sameUser(e.assignee?.login, target))
-        .sort((a, b) => b.id - a.id)[0];
-      // A queued event must not undo a newer assignment by another maintainer.
+      const latest = latestAssignmentIn(timeline, target);
       if (latest?.event === 'assigned' && time(latest.created_at) >= startsAt && sameUser(latest.actor?.login, payload.sender?.login)) {
         const actor = latest.actor.login;
         let problem = '';
-        if (sameUser(actor, target)) problem = 'Self-assignment is not allowed. Please ask another maintainer to assign you.';
-        else if (actor !== BOT && !await maintainer(actor)) problem = 'Only maintainers can assign contributors.';
-        else if (actor !== BOT && triageUnconfirmed) problem = 'The triage state of this issue could not be confirmed, so this assignment was reverted. A maintainer can assign you again once it is.';
+        if (!pilot && sameUser(actor, target)) problem = 'Self-assignment is not allowed. Please ask another maintainer to assign you.';
+        else if (!pilot && actor !== BOT && !await maintainer(actor)) problem = 'Only maintainers can assign contributors.';
+        else if (actor !== BOT && triageUnconfirmed) problem = 'The triage state of this issue could not be confirmed, so this assignment was reverted. ' +
+          (pilot ? selfAssignment : 'A maintainer can assign you again once it is.');
         else if (actor !== BOT) {
           const assignments = await list(api.issues.listForRepo, { state: 'open', assignee: target });
-          problem = assignmentProblem({ ...current, assignees: [] }, target, assignments.filter(i => i.number !== number));
+          const assignees = pilot ? current.assignees.filter(a => !sameUser(a.login, target)) : [];
+          const canTriage = await canTriageOnAssignment(current, actor);
+          // A later triage decision does not invalidate an earlier assignment
+          // or exempt it from capacity, beginner-label and occupancy checks.
+          const relabeled = pilot && triageAddedAfter(timeline, latest);
+          const triagedAtAssignment = relabeled && !hasLabel(payload.issue, config.needsTriageLabel);
+          problem = assignmentProblem({ ...current, assignees }, target, assignments.filter(i => i.number !== number),
+            policy, { canTriage: canTriage || triagedAtAssignment });
+          if (!problem && canTriage && !relabeled) {
+            if (!await attempt(`Triage of #${number}`, () => completeTriage(number, target, { assignmentId: latest.id }))) {
+              problem = 'Triage could not be completed, so this assignment was reverted.';
+            }
+          }
         }
         if (problem && await unassign(number, target, async () => (await latestAssignment(number, target))?.id === latest.id)) {
           synced = true; // unassign() already synchronized the label.
@@ -905,13 +1068,16 @@ async function run({ github, context, core, start, now = Date.now() }) {
       // issue, so every other open PR sharing a linked issue is validated again.
       const subject = await getPR(payload.pull_request.number);
       const linked = new Set([subject.body, payload.changes?.body?.from].flatMap(body => issueLinks(body, repository).map(l => l.number)));
-      for (const other of await openPRs(true)) {
+      const open = await openPRs(true);
+      if (pilot && payload.action !== 'edited' && !closedByThisRun.has(subject.number)) await recheckCapacity(subject);
+      for (const other of open) {
         if (other.number !== subject.number && issueLinks(other.body, repository).some(l => linked.has(l.number))) {
           await attempt(`PR #${other.number} duplicate revalidation`, () => checkPR(other.number));
         }
       }
     }
-    if (errors.length) throw new AggregateError(errors, errors.map(e => e.message).join('\n'));
+    await recheckClosures();
+    reportErrors();
     return;
   }
   const prs = await openPRs();
@@ -938,7 +1104,8 @@ async function run({ github, context, core, start, now = Date.now() }) {
     const cleanup = await list(api.issues.listForRepo, { state: 'all', labels: config.cleanupLabel });
     for (const item of cleanup.filter(i => i.pull_request)) await finishClosure(item.number);
   }
-  if (errors.length) throw new AggregateError(errors, errors.map(e => e.message).join('\n'));
+  await recheckClosures();
+  reportErrors();
   core.info('Contribution policy processing completed.');
 }
 

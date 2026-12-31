@@ -7,8 +7,32 @@ apply after activation, including to draft PRs.
 
 ## Picking up work
 
-These rules follow the organization's approved
+The default rules follow the organization's approved
 [triage and assignment policy](https://github.com/kubescape/project-governance/blob/main/CONTRIBUTING.md#triage-and-assignment).
+
+### Assignment pilot
+
+Only `kubescape/kubevuln` and `kubescape/kubescape` can opt in with
+`assignment-pilot: 'true'` on the pinned action. The default is off.
+Count assignments and PRs separately in each repository. The pilot
+implements [the proposed assignment rules](https://github.com/kubescape/project-governance/pull/51).
+
+- After triage anyone can use `/assign-me` or `/assign @user` on a free issue.
+  While `status: needs-triage` is present, only triagers and maintainers can
+  assign themselves or someone else. A confirmed assignment clears the label
+  unless someone has since reopened triage.
+  GitHub UI and API assignments follow the same rules.
+- Each contributor can hold five active issue assignments. The limit of two per
+  beginner label still applies. Reopening an issue releases an assignment
+  made since rollout if it would exceed either limit. Only maintainers can
+  unassign someone else.
+- Separately, the first five open PRs per author by PR number can pass the
+  check. Count drafts and PRs with failing checks from `CONTRIBUTION_POLICY_START`
+  onward. Maintainer and bot PRs remain exempt. A sixth PR fails the check
+  without being closed for that reason. Closing, merging or reopening an earlier
+  PR triggers revalidation even if the two PRs link different issues.
+
+### Default assignment rules
 
 1. New issues receive `status: needs-triage`, except issues opened by a maintainer
    with write, maintain or admin permission. For other issues, a maintainer
@@ -103,8 +127,8 @@ triage or assignment, but these failures remain visible in the check. An assigne
 
 Only one open linked PR per issue is allowed. A PR can block a later PR only if
 it is itself eligible: its linked issues exist, are open and triaged, and its
-author is assigned. Eligibility is decided without looking at other PRs, so an
-invalid earlier PR (for example one that also links a nonexistent issue) never blocks a
+author is assigned. In the pilot it must also be within the open PR limit.
+An invalid earlier PR (for example one that also links a nonexistent issue) never blocks a
 valid later one. Among eligible PRs the one with the lowest number is kept and
 later PRs are closed with a link to it, whatever order events arrive in. Both `Fixes` and `Refs` count, including
 draft PRs. Opening, reopening, editing or closing a PR, and issue events such as
@@ -136,7 +160,7 @@ state and again immediately before each assignment:
   qualifies, and neither does text typed by a contributor);
 - the author was assigned to every fixing issue being restored when the PR was closed;
 - each issue is still open and triaged, and nobody is assigned to it;
-- the author's current assignments plus all issues being restored stay within the three-assignment
+- the author's current assignments plus all issues being restored stay within the repository's assignment
   and beginner-label limits (checked for the whole PR before anything is assigned);
 - no other eligible PR exists for the issue, and the PR still passes every other policy check.
 
@@ -146,7 +170,7 @@ assignment check. A closure gets one recovery attempt: reopening again after tha
 repeated event, or an assignment later removed by a maintainer never triggers another.
 If an API call fails the PR is not closed and no outcome is recorded, so the next
 event or scheduled run retries. If the closure record could not be written,
-recovery is unavailable and a maintainer must assign the author. Recovery runs
+recovery is unavailable and the author needs a new assignment. Recovery runs
 inside the normal policy check, so duplicate PR detection still applies afterwards.
 
 Closing an unmerged PR releases its author's linked fixing-issue assignments,
@@ -237,13 +261,13 @@ findings with code changes and reproducible evidence, and retain unresolved
 findings until their prerequisites are met. Do not disable reviewers or add
 repository/path exclusions to avoid review.
 
-1. First merge the organization-wide policy proposal in
-   `kubescape/project-governance#41`. Next review the shared workflow in
-   `kubescape/workflows#110` and merge it after maintainer approval. Then
-   validate the implementation in `kubescape/kubevuln#1270` before wider adoption.
-   This changes the existing allowance for small issue-free PRs. The assignment
-   cap is three **per repository**. Start with a pilot in `kubescape/kubevuln`;
-   keep every other repository disabled until the pilot is reviewed.
+1. Review and merge `kubescape/project-governance#51`, then `kubescape/workflows#123`.
+   The default limit is three active issue assignments per repository.
+   See the [assignment pilot](#assignment-pilot) for the new limits.
+   Validate the new rules in `kubescape/kubevuln` first. Once maintainers accept
+   the results, enable them in `kubescape/kubescape` using the same verified pin.
+   Keep the existing rollout timestamp in kubevuln and set a separate UTC start
+   in kubescape. Leave the opt-in unset in all other callers.
 2. Inventory every organization repository, including the `private` flag and
    current write permissions. Generate caller workflows with
    `scripts/contribution-policy-rollout.py --inventory INVENTORY.jsonl --sha FULL_SHA --output LOCAL_DIRECTORY`.
@@ -257,9 +281,8 @@ repository/path exclusions to avoid review.
    are skipped there so every PR is not blocked on an impossible issue link.
 4. Each caller pins the shared action to a full reviewed commit SHA. Before
    merging the rollout callers or activating the pilot, verify that commit is
-   present on `kubescape/workflows` `main` and contains the action. The current
-   rollout depends on `kubescape/workflows#110`; its PR-branch SHA is not a
-   substitute for this check. Squash or rebase merging can change commit SHAs:
+   present on `kubescape/workflows` `main` and contains the action with the
+   `assignment-pilot` input. Squash or rebase merging can change commit SHAs:
    select a commit from `main` after merge and update every caller if necessary,
    including the disabled caller bundled with the shared action itself.
    The action executes from its downloaded directory and never checks out the PR.
@@ -332,6 +355,9 @@ Tooling note: actionlint v1.7.12 does not recognize GitHub's documented
 removing it causes pending assignment commands to replace each other.
 
 ## Reproducible review evidence
+
+Run `node --test --test-name-pattern='assignment pilot' .github/actions/contribution-policy/tests/policy.test.cjs`
+for the opt-in pilot. The historical proofs below exercise the default rules.
 
 Run from the workflows checkout with Node.js and Git available:
 
