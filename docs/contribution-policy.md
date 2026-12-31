@@ -19,10 +19,13 @@ implements [the proposed assignment rules](https://github.com/kubescape/project-
 
 - After triage anyone can use `/assign-me` or `/assign @user` on a free issue.
   While `status: needs-triage` is present, only triagers and maintainers can
-  assign themselves or someone else. A confirmed assignment clears the label.
+  assign themselves or someone else. A confirmed assignment clears the label
+  unless someone has since reopened triage.
   GitHub UI and API assignments follow the same rules.
 - Each contributor can hold five active issue assignments. The limit of two per
-  beginner label still applies. Only maintainers can unassign someone else.
+  beginner label still applies. Reopening an issue releases an assignment
+  made since rollout if it would exceed either limit. Only maintainers can
+  unassign someone else.
 - Separately, the first five open PRs per author by PR number can pass the
   check. Count drafts and PRs with failing checks from `CONTRIBUTION_POLICY_START`
   onward. Maintainer and bot PRs remain exempt. A sixth PR fails the check
