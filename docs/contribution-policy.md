@@ -343,6 +343,9 @@ real token permissions, event delivery and rulesets must be verified during
 activation. Normal unprivileged PR CI runs these tests. The privileged automation
 runs the pinned shared action only and does not run a PR's tests or build scripts.
 
+To verify them in a disposable repository first, follow the
+[sandbox trial runbook](contribution-policy-sandbox-runbook.md).
+
 GitHub references:
 
 - [Actions event policies and pull_request_target](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target)
