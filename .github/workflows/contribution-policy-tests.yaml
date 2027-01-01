@@ -28,6 +28,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - run: node --test .github/actions/contribution-policy/tests/policy.test.cjs
+      - run: node --test .github/actions/contribution-policy/tests/e2e/github-sim.test.cjs
       - run: python3 -m unittest discover -s tests -p 'test_contribution_policy_rollout.py' -v
       - name: Reproduce offline before and after behavior
         run: |

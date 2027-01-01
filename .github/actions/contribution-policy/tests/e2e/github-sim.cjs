@@ -1,7 +1,9 @@
 'use strict';
 
 // An in-memory GitHub for contribution policy tests. It models what GitHub does, never what
-// the policy decides, so it accepts any assignment whoever makes it.
+// the policy decides, so it accepts any assignment whoever makes it. Keep it that way: where
+// policy.cjs differs from an agreed rule, mark the scenario test as a known gap instead of
+// changing the simulator to make it pass.
 //
 //   const sim = createSim();
 //   const repo = sim.repo('kubescape/kubevuln', { roles: { tara: 'triage' } });
