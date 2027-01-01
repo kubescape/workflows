@@ -308,6 +308,33 @@ repository/path exclusions to avoid review.
    existing or future repositories. Workflow templates are onboarding aids,
    not organization-wide enforcement.
 
+### Preflight check
+
+Before enabling the policy in a repository, or changing its pin or inputs, run
+the preflight check from an up-to-date `kubescape/workflows` checkout:
+
+```sh
+gh api --paginate repos/kubescape/kubevuln/labels > labels.json
+python3 scripts/contribution-policy-preflight.py --target ../kubevuln \
+  --repository kubescape/kubevuln --labels labels.json --start 2026-12-01T00:00:00Z
+```
+
+The script only reads local files and Git objects. It makes no network requests
+and changes nothing. Without `--target` it checks only the shared action, its
+configuration and the caller template. Use `--main-ref upstream/main` if `origin`
+is a fork, and `--json` for machine-readable output.
+
+- `FAIL` is blocking and makes the exit code 1. Examples are a pin that is not a
+  full SHA on `main`, an input that the pinned action would ignore, a missing or
+  misspelled label, and a trigger or permission that differs from the template.
+- `WARN` needs a decision but does not block: an older pin, a missing beginner
+  label, a different schedule, or a check skipped because its option was not given.
+- Exit code 2 means that the command was used incorrectly.
+
+Inputs, settings and labels are checked against the action at the caller's pin,
+because that is the version that runs. The script cannot check the `pull_request_target`
+allowance, the stored value of the repository variable, token permissions or rulesets.
+
 To disable automation, remove `CONTRIBUTION_POLICY_START` and remove the required
 status from the ruleset together, so PRs are not left waiting for a disabled check.
 Keep the original rollout timestamp when re-enabling to preserve exemptions.
