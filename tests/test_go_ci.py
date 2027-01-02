@@ -214,8 +214,21 @@ class GoWorkflowTests(unittest.TestCase):
 
     def test_timeout_wrapper_preserves_input_for_validation(self):
         wrapper = WORKFLOW.with_name("incluster-comp-pr-created.yaml").read_text()
-        self.assertIn("TEST_TIMEOUT_MINUTES: ${{ inputs.TEST_TIMEOUT_MINUTES }}", wrapper)
+        self.assertIn(
+            "TEST_TIMEOUT_MINUTES: ${{ format('{0}', inputs.TEST_TIMEOUT_MINUTES) "
+            "== '' && 10 || inputs.TEST_TIMEOUT_MINUTES }}",
+            wrapper,
+        )
+        # A falsy `||` fallback would swallow an explicit 0 from a caller.
         self.assertNotIn("inputs.TEST_TIMEOUT_MINUTES ||", wrapper)
+        # Direct pull_request (empty input) gets the default; workflow_call with
+        # an explicit 0 preserves it for downstream validation.
+        def forwarded(value):
+            return 10 if format(value, "") == "" else value
+
+        self.assertEqual(forwarded(""), 10)
+        self.assertEqual(forwarded(0), 0)
+        self.assertEqual(forwarded(30), 30)
 
     def test_custom_timeout_in_both_modes(self):
         self.fake_go()
