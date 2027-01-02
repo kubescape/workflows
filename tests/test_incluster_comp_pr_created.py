@@ -69,9 +69,29 @@ class InclusterPrCreatedTests(unittest.TestCase):
         cls.triggers = cls.data.get("on") or cls.data.get(True) or {}
         cls.with_inputs = cls.data["jobs"]["test"]["with"]
 
-    def forwarded(self, inputs):
+    def forwarded(self, inputs, call=False):
+        # workflow_call applies declared input defaults before the wrapper sees
+        # them; a direct pull_request has no inputs at all.
+        call_defaults = self.triggers["workflow_call"]["inputs"] if call else {}
+        merged = {}
+        for name in (
+            "GO_VERSION",
+            "GO111MODULE",
+            "CGO_ENABLED",
+            "UNIT_TESTS_PATH",
+            "BUILD_PATH",
+            "TEST_TIMEOUT_MINUTES",
+            "TEST_PARALLELISM",
+            "TEST_PACKAGE_PARALLELISM",
+        ):
+            if name in inputs:
+                merged[name] = inputs[name]
+            elif "default" in call_defaults.get(name, {}):
+                merged[name] = call_defaults[name]["default"]
+            else:
+                merged[name] = ""
         return {
-            key: evaluate(value, inputs)
+            key: evaluate(value, merged)
             for key, value in self.with_inputs.items()
             if not key.startswith("#")
         }
@@ -83,12 +103,13 @@ class InclusterPrCreatedTests(unittest.TestCase):
         self.assertEqual(job["uses"], "./.github/workflows/go-basic-tests.yaml")
 
     def test_direct_pull_request_defaults(self):
-        got = self.forwarded({})
+        got = self.forwarded({}, call=False)
         self.assertEqual(got["GO_VERSION"], "1.19")
         self.assertEqual(got["CGO_ENABLED"], 1)
         self.assertEqual(got["TEST_TIMEOUT_MINUTES"], 10)
-        self.assertEqual(got["UNIT_TESTS_PATH"], "./...")
-        self.assertEqual(got["BUILD_PATH"], "./...")
+        # go.work at the repo root only includes ./testdata
+        self.assertEqual(got["UNIT_TESTS_PATH"], "./testdata/.")
+        self.assertEqual(got["BUILD_PATH"], "./testdata/.")
         self.assertEqual(got["TEST_PARALLELISM"], 0)
         self.assertEqual(got["TEST_PACKAGE_PARALLELISM"], 0)
         for key, value in got.items():
@@ -108,7 +129,7 @@ class InclusterPrCreatedTests(unittest.TestCase):
             "TEST_PARALLELISM": 4,
             "TEST_PACKAGE_PARALLELISM": 2,
         }
-        got = self.forwarded(caller)
+        got = self.forwarded(caller, call=True)
         self.assertEqual(got["GO_VERSION"], "1.25")
         self.assertEqual(got["CGO_ENABLED"], 0)
         self.assertEqual(got["TEST_TIMEOUT_MINUTES"], 30)
@@ -117,16 +138,21 @@ class InclusterPrCreatedTests(unittest.TestCase):
         self.assertEqual(got["TEST_PARALLELISM"], 4)
         self.assertEqual(got["TEST_PACKAGE_PARALLELISM"], 2)
 
+    def test_workflow_call_omitted_paths_keep_declared_defaults(self):
+        got = self.forwarded({"GO_VERSION": "1.25"}, call=True)
+        self.assertEqual(got["UNIT_TESTS_PATH"], "./...")
+        self.assertEqual(got["BUILD_PATH"], "./...")
+
     def test_pull_request_caller_inputs_not_overwritten(self):
         # A called reusable workflow sees the caller's github.event_name, so
         # gating defaults on event_name would clobber these caller inputs.
         caller = {"GO_VERSION": "1.25", "CGO_ENABLED": 0, "TEST_TIMEOUT_MINUTES": 0}
-        got = self.forwarded(caller)
+        got = self.forwarded(caller, call=True)
         self.assertEqual(got["GO_VERSION"], "1.25")
         self.assertEqual(got["CGO_ENABLED"], 0)
         self.assertEqual(got["TEST_TIMEOUT_MINUTES"], 0)
 
-    def test_workflow_call_defaults_match_direct_pr(self):
+    def test_workflow_call_defaults(self):
         call_inputs = self.triggers["workflow_call"]["inputs"]
         self.assertEqual(call_inputs["CGO_ENABLED"]["default"], 1)
         self.assertEqual(call_inputs["TEST_TIMEOUT_MINUTES"]["default"], 10)

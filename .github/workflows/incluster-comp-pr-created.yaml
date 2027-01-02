@@ -59,14 +59,16 @@ jobs:
       security-events: write 
     uses: ./.github/workflows/go-basic-tests.yaml
     # On a direct pull_request event, workflow_call inputs are empty. Fall back
-    # to the workflow_call defaults only when an input is empty/absent, so
-    # caller-supplied values (including numeric 0) are never overwritten.
+    # only when an input is empty, so caller-supplied values (including numeric
+    # 0) and workflow_call defaults are never overwritten. On a direct PR in
+    # this repository, test/build paths point at ./testdata/. because go.work
+    # only includes ./testdata (./... fails at the repo root).
     with:
       GO_VERSION: ${{ inputs.GO_VERSION == '' && '1.19' || inputs.GO_VERSION }}
       GO111MODULE: ${{ inputs.GO111MODULE }}
       CGO_ENABLED: ${{ format('{0}', inputs.CGO_ENABLED) == '' && 1 || inputs.CGO_ENABLED }}
-      UNIT_TESTS_PATH: ${{ inputs.UNIT_TESTS_PATH == '' && './...' || inputs.UNIT_TESTS_PATH }}
-      BUILD_PATH: ${{ inputs.BUILD_PATH == '' && './...' || inputs.BUILD_PATH }}
+      UNIT_TESTS_PATH: ${{ inputs.UNIT_TESTS_PATH == '' && './testdata/.' || inputs.UNIT_TESTS_PATH }}
+      BUILD_PATH: ${{ inputs.BUILD_PATH == '' && './testdata/.' || inputs.BUILD_PATH }}
       TEST_TIMEOUT_MINUTES: ${{ format('{0}', inputs.TEST_TIMEOUT_MINUTES) == '' && 10 || inputs.TEST_TIMEOUT_MINUTES }}
       TEST_PARALLELISM: ${{ inputs.TEST_PARALLELISM || 0 }}
       TEST_PACKAGE_PARALLELISM: ${{ inputs.TEST_PACKAGE_PARALLELISM || 0 }}
