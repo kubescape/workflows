@@ -58,13 +58,16 @@ jobs:
       pull-requests: write
       security-events: write 
     uses: ./.github/workflows/go-basic-tests.yaml
+    # On a direct pull_request event, workflow_call inputs are empty. Supply the
+    # same defaults as the workflow_call declaration so reusable workflow input
+    # validation does not fail before any job is created.
     with:
-      GO_VERSION: ${{ inputs.GO_VERSION }}
+      GO_VERSION: ${{ github.event_name == 'pull_request' && '1.19' || inputs.GO_VERSION }}
       GO111MODULE: ${{ inputs.GO111MODULE }}
-      CGO_ENABLED: ${{ inputs.CGO_ENABLED }}
-      UNIT_TESTS_PATH: ${{ inputs.UNIT_TESTS_PATH }}
-      BUILD_PATH: ${{ inputs.BUILD_PATH }}
-      TEST_TIMEOUT_MINUTES: ${{ inputs.TEST_TIMEOUT_MINUTES }}
+      CGO_ENABLED: ${{ github.event_name == 'pull_request' && 1 || inputs.CGO_ENABLED }}
+      UNIT_TESTS_PATH: ${{ github.event_name == 'pull_request' && './...' || inputs.UNIT_TESTS_PATH }}
+      BUILD_PATH: ${{ github.event_name == 'pull_request' && './...' || inputs.BUILD_PATH }}
+      TEST_TIMEOUT_MINUTES: ${{ github.event_name == 'pull_request' && 10 || inputs.TEST_TIMEOUT_MINUTES }}
       TEST_PARALLELISM: ${{ inputs.TEST_PARALLELISM || 0 }}
       TEST_PACKAGE_PARALLELISM: ${{ inputs.TEST_PACKAGE_PARALLELISM || 0 }}
       # TEST_MULTI_ENVIRONMENTS: ${{ inputs.TEST_MULTI_ENVIRONMENTS }}
